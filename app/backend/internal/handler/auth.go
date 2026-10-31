@@ -2,6 +2,8 @@
 package handler
 
 import (
+	"errors"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -51,6 +53,9 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	}
 	token, expireAt, user, err := h.userSvc.Login(req.Username, req.Password, ip)
 	if err != nil {
+		if lockedResponse(c, err) {
+			return
+		}
 		response.Fail(c, response.CodeUnauthorized, err.Error())
 		return
 	}
@@ -61,6 +66,18 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		ExpiresAt: expireAt,
 		User:      full,
 	})
+}
+
+// lockedResponse 登录处于冷却期时返回 HTTP 429（带 Retry-After 与剩余秒数），并返回 true。
+func lockedResponse(c *gin.Context, err error) bool {
+	var le *service.LoginLockedError
+	if !errors.As(err, &le) {
+		return false
+	}
+	secs := le.RetryAfterSeconds()
+	c.Header("Retry-After", strconv.Itoa(secs))
+	response.JSON(c, http.StatusTooManyRequests, http.StatusTooManyRequests, le.Error(), gin.H{"retry_after": secs})
+	return true
 }
 
 // SetupStatus 返回系统是否需要初始化（注册首个超级管理员）。
@@ -133,9 +150,12 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 		return
 	}
 	userID := middleware.CurrentUserID(c)
-	// 校验旧密码
-	if _, _, _, err := h.userSvc.Login(middleware.CurrentUsername(c), req.OldPassword, ""); err != nil {
-		response.Fail(c, response.CodeUnauthorized, "旧密码错误")
+	// 校验旧密码（与登录共用失败计数与冷却，防止借已登录会话暴力猜测密码）
+	if _, _, _, err := h.userSvc.Login(middleware.CurrentUsername(c), req.OldPassword, middleware.GetClientIP(c)); err != nil {
+		if lockedResponse(c, err) {
+			return
+		}
+		response.Fail(c, response.CodeUnauthorized, strings.Replace(err.Error(), "用户名或密码错误", "旧密码错误", 1))
 		return
 	}
 	if err := h.userSvc.ResetPassword(userID, req.NewPassword); err != nil {

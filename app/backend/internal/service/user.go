@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -21,6 +22,7 @@ type UserService struct {
 	permRepo *repository.PermissionRepo
 	jwtMgr   *jwt.Manager
 	cfg      *config.Config
+	guard    *LoginGuard
 }
 
 // NewUserService 创建用户服务。
@@ -31,22 +33,44 @@ func NewUserService(cfg *config.Config) *UserService {
 		permRepo: repository.NewPermissionRepo(),
 		jwtMgr:   jwt.New(cfg.JWT.Secret, cfg.JWT.Issuer, cfg.JWT.ExpireHour),
 		cfg:      cfg,
+		guard:    NewLoginGuard(),
 	}
 }
 
+var (
+	dummyHashOnce sync.Once
+	dummyHash     []byte
+)
+
+// compareDummyPassword 用户不存在时也做一次耗时相同的密码校验，避免通过响应时间判断用户名是否存在。
+func compareDummyPassword(password string) {
+	dummyHashOnce.Do(func() {
+		dummyHash, _ = bcrypt.GenerateFromPassword([]byte("streamswitch-dummy-password"), bcrypt.DefaultCost)
+	})
+	_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
+}
+
 // Login 管理员登录，返回令牌与用户信息。
+//
+// 受登录防暴力破解限制（见 LoginGuard）：冷却期内返回 *LoginLockedError，不再校验密码。
 func (s *UserService) Login(username, password, clientIP string) (string, int64, *models.User, error) {
+	if err := s.guard.Check(clientIP, username); err != nil {
+		return "", 0, nil, err
+	}
 	u, err := s.userRepo.GetByUsername(username)
 	if err != nil {
 		// 统一错误提示，避免暴露用户名是否存在
-		return "", 0, nil, fmt.Errorf("用户名或密码错误")
+		compareDummyPassword(password)
+		return "", 0, nil, s.guard.Fail(clientIP, username)
 	}
+	if err := bcrypt.CompareHashAndPassword([]byte(u.Password), []byte(password)); err != nil {
+		return "", 0, nil, s.guard.Fail(clientIP, username)
+	}
+	// 密码正确后才提示禁用，避免不知道密码的人借此确认账号存在
 	if u.Status != 1 {
 		return "", 0, nil, fmt.Errorf("账号已被禁用")
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(u.Password), []byte(password)); err != nil {
-		return "", 0, nil, fmt.Errorf("用户名或密码错误")
-	}
+	s.guard.Success(clientIP, username)
 	token, expireAt := s.jwtMgr.Generate(u.ID, u.Username, u.IsSuper == 1)
 	_ = s.userRepo.UpdateLoginInfo(u.ID, clientIP)
 	logger.Info("用户登录成功: %s (IP=%s)", u.Username, clientIP)

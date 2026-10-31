@@ -2,6 +2,7 @@
 package middleware
 
 import (
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -129,24 +130,29 @@ func isSuper(c *gin.Context) bool {
 
 // ClientIP 从请求中提取真实客户端 IP。
 //
-// 优先读取 X-Forwarded-For（取第一段），其次 X-Real-IP，最后 RemoteAddr。
+// 只有来自本机反向代理（回环地址，即同机 Nginx）的请求才信任代理头：优先 X-Real-IP（Nginx 用
+// $remote_addr 覆盖写入，客户端无法伪造），其次 X-Forwarded-For 的最后一段（Nginx 追加的那一段）。
+// 不取 X-Forwarded-For 第一段：那一段由客户端自行填写，可被用来伪造 IP 绕过登录限流等按 IP 的限制。
+// 直连后端的请求一律使用 TCP 对端地址。
 func ClientIP(c *gin.Context) string {
+	remote := c.Request.RemoteAddr
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		remote = host
+	}
+	remote = strings.Trim(remote, "[]")
+	if ip := net.ParseIP(remote); ip == nil || !ip.IsLoopback() {
+		return remote
+	}
+	if rip := strings.TrimSpace(c.GetHeader("X-Real-IP")); net.ParseIP(rip) != nil {
+		return rip
+	}
 	if xff := c.GetHeader("X-Forwarded-For"); xff != "" {
-		// XFF 可能是 "client, proxy1, proxy2"，取第一个
 		parts := strings.Split(xff, ",")
-		if ip := strings.TrimSpace(parts[0]); ip != "" {
+		if ip := strings.TrimSpace(parts[len(parts)-1]); net.ParseIP(ip) != nil {
 			return ip
 		}
 	}
-	if rip := c.GetHeader("X-Real-IP"); rip != "" {
-		return strings.TrimSpace(rip)
-	}
-	// RemoteAddr 形如 "1.2.3.4:5678"
-	addr := c.Request.RemoteAddr
-	if idx := strings.LastIndex(addr, ":"); idx > 0 {
-		addr = addr[:idx]
-	}
-	return strings.Trim(addr, "[]")
+	return remote
 }
 
 // RequestOrigin 把请求来源（协议/主机/端口）写入 request context，

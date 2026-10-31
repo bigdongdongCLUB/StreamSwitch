@@ -44,12 +44,20 @@ async function request(method, path, { params, body } = {}) {
   }
 
   if (!resp.ok || !data) {
-    throw new Error((data && data.message) || `请求失败 (HTTP ${resp.status})`)
+    throw apiError((data && data.message) || `请求失败 (HTTP ${resp.status})`, resp.status, data)
   }
   if (data.code !== 0) {
-    throw new Error(data.message || '操作失败')
+    throw apiError(data.message || '操作失败', resp.status, data)
   }
   return data.data
+}
+
+// 错误对象附带 HTTP 状态与响应数据（如登录冷却时的 retry_after），供页面按需处理
+function apiError(message, status, body) {
+  const e = new Error(message)
+  e.status = status
+  e.data = (body && body.data) || null
+  return e
 }
 
 // 带进度的文件上传（XHR，fetch 不支持上传进度）
