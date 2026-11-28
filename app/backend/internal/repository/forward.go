@@ -63,6 +63,13 @@ func (r *ForwardRepo) UpdateZLMKey(id uint64, key string) error {
 	return err
 }
 
+// ClearMissingProxy 清除已从 ZLM 移除的代理，等待源流上线后重新启动。
+func (r *ForwardRepo) ClearMissingProxy(id uint64) error {
+	_, err := exec(`UPDATE stream_forward SET zlm_key='', run_status='idle', last_error='', updated_at=? WHERE id=?`,
+		time.Now().Unix(), id)
+	return err
+}
+
 // Delete 删除转推流任务。
 func (r *ForwardRepo) Delete(id uint64) error {
 	_, err := exec(`DELETE FROM stream_forward WHERE id=?`, id)

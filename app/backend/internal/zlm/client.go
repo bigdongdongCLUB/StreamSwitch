@@ -9,6 +9,7 @@ package zlm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -304,6 +305,17 @@ func (c *Client) AddStreamPusherProxy(ctx context.Context, req ForwardAddReq) (s
 func (c *Client) DelStreamPusherProxy(ctx context.Context, key string) error {
 	params := url.Values{"key": {key}}
 	return c.do(ctx, "/index/api/delStreamPusherProxy", params, nil)
+}
+
+// HasStreamPusherProxy 查询代理是否仍存在，包含正在由 ZLM 重试的代理。
+func (c *Client) HasStreamPusherProxy(ctx context.Context, key string) (bool, error) {
+	const notFound = -500
+	err := c.do(ctx, "/index/api/getProxyPusherInfo", url.Values{"key": {key}}, nil)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Code == notFound {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // ListStreamPusherProxy 列出 ZLM 中当前的转推流任务。

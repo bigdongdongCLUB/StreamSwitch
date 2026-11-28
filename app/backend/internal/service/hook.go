@@ -150,13 +150,16 @@ func (s *HookService) HandleStreamChanged(ev *zlm.StreamChangedEvent) {
 		s.proxyRepo.UpdateRunStatus(st.ID, "running", "")
 		// 联动：源上线时自动拉起等待中的转推任务（含制播输出流）
 		if s.forwardSvc != nil {
-			s.forwardSvc.StartBySource(ev.App, ev.Stream)
+			s.forwardSvc.SyncBySource(ev)
 		}
 		return
 	}
 	// 下线
 	s.streamRepo.MarkOffline(st.ID, now)
 	logger.Info("流下线: %s/%s", ev.App, ev.Stream)
+	if s.forwardSvc != nil {
+		s.forwardSvc.SyncBySource(ev)
+	}
 }
 
 // HandleFlowReport 处理 on_flow_report 流量统计事件。

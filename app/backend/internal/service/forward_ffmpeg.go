@@ -17,14 +17,17 @@ import (
 // ---------------------------------------------------------------------------
 // RTMPS 转推通道（ffmpeg 进程）
 //
-// ZLM 的 addStreamPusherProxy 不支持 rtmps 目标地址（URL 解析失败）。
-// rtmps 目标（YouTube/Facebook/Instagram 等强制 TLS 的平台）改由本机完整版
-// ffmpeg 进程转推：拉本机 ZLM 的 HTTP-FLV（带内部令牌），-c copy 转封装直推目标。
+// rtmps 目标由本机 ffmpeg 进程转推：拉本机 ZLM 的 HTTP-FLV（带内部令牌），
+// -c copy 转封装直推目标。
 // ---------------------------------------------------------------------------
 
 // isRTMPS 判断目标地址是否为 RTMPS。
 func isRTMPS(dstURL string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(dstURL)), "rtmps://")
+}
+
+func usesFFmpeg(f *models.StreamForward) bool {
+	return isRTMPS(f.DstURL) || strings.EqualFold(f.Schema, "rtmps")
 }
 
 // forwardProcEntry 运行中的转推 ffmpeg 进程。
@@ -185,18 +188,23 @@ func (s *ForwardService) stopFFmpeg(f *models.StreamForward) {
 
 // Start 启动转推任务：rtmp 目标走 ZLM proxy，rtmps 目标走 ffmpeg 通道。
 func (s *ForwardService) Start(id uint64) error {
+	defer lockForward(id)()
 	f, err := s.repo.GetByID(id)
 	if err != nil {
 		return fmt.Errorf("转推流任务不存在")
 	}
+	return s.start(f)
+}
+
+func (s *ForwardService) start(f *models.StreamForward) error {
 	if f.Status != 1 {
 		return fmt.Errorf("任务已禁用，无法启动")
 	}
-	// rtmps 目标走 ffmpeg 通道（ZLM proxy 不支持 rtmps）
-	if isRTMPS(f.DstURL) || strings.EqualFold(f.Schema, "rtmps") {
+	if usesFFmpeg(f) {
 		return s.startFFmpeg(f)
 	}
 
+	id := f.ID
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	key, err := s.zlmClient.AddStreamPusherProxy(ctx, zlm.ForwardAddReq{
@@ -224,16 +232,13 @@ func (s *ForwardService) Start(id uint64) error {
 	return nil
 }
 
-// Stop 停止转推任务。
-func (s *ForwardService) Stop(id uint64) error {
-	f, err := s.repo.GetByID(id)
-	if err != nil {
-		return fmt.Errorf("转推流任务不存在")
-	}
+// stop 停止转推任务，调用方须持有任务锁。
+func (s *ForwardService) stop(f *models.StreamForward) {
+	id := f.ID
 	// ffmpeg 通道
 	if f.ZLMKey == "ffmpeg" {
 		s.stopFFmpeg(f)
-		return nil
+		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -245,5 +250,4 @@ func (s *ForwardService) Stop(id uint64) error {
 	s.repo.UpdateZLMKey(id, "")
 	s.repo.UpdateRunStatus(id, "stopped", "")
 	logger.Info("转推流任务已停止: id=%d", id)
-	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"livems/internal/config"
@@ -23,6 +24,16 @@ type ForwardService struct {
 	logRepo    *repository.LogRepo
 	zlmClient  *zlm.Client
 	cfg        *config.Config
+}
+
+// 启停、修改和恢复同一任务时串行执行，防止同步任务覆盖手动操作。
+// 固定数量的锁避免为历史任务保留锁。
+var forwardLocks [64]sync.Mutex
+
+func lockForward(id uint64) func() {
+	mu := &forwardLocks[id%uint64(len(forwardLocks))]
+	mu.Lock()
+	return mu.Unlock
 }
 
 // NewForwardService 创建转推流服务。
@@ -109,6 +120,7 @@ func (s *ForwardService) Create(req *CreateForwardRequest, userID uint64) (*mode
 
 // Toggle 启用/禁用转推流任务。
 func (s *ForwardService) Toggle(id uint64) (int, error) {
+	defer lockForward(id)()
 	f, err := s.repo.GetByID(id)
 	if err != nil {
 		return 0, fmt.Errorf("转推流任务不存在")
@@ -116,13 +128,14 @@ func (s *ForwardService) Toggle(id uint64) (int, error) {
 	newStatus := 1
 	if f.Status == 1 {
 		newStatus = 0
-		_ = s.Stop(id)
+		s.stop(f)
 	}
 	if err := s.repo.UpdateStatus(id, newStatus); err != nil {
 		return 0, err
 	}
 	if newStatus == 1 {
-		if err := s.Start(id); err != nil {
+		f.Status = newStatus
+		if err := s.start(f); err != nil {
 			return 1, err
 		}
 	}
@@ -131,6 +144,7 @@ func (s *ForwardService) Toggle(id uint64) (int, error) {
 
 // Update 更新转推流任务。
 func (s *ForwardService) Update(id uint64, req *CreateForwardRequest) error {
+	defer lockForward(id)()
 	f, err := s.repo.GetByID(id)
 	if err != nil {
 		return fmt.Errorf("转推流任务不存在")
@@ -168,15 +182,18 @@ func (s *ForwardService) Update(id uint64, req *CreateForwardRequest) error {
 		return err
 	}
 	if needRestart && f.Status == 1 {
-		_ = s.Stop(id)
-		return s.Start(id)
+		s.stop(f)
+		return s.start(f)
 	}
 	return nil
 }
 
 // Delete 删除转推流任务。
 func (s *ForwardService) Delete(id uint64) error {
-	_ = s.Stop(id)
+	defer lockForward(id)()
+	if f, err := s.repo.GetByID(id); err == nil {
+		s.stop(f)
+	}
 	return s.repo.Delete(id)
 }
 
@@ -190,65 +207,108 @@ func (s *ForwardService) Get(id uint64) (*models.StreamForward, error) {
 	return s.repo.GetByID(id)
 }
 
-// StartBySource 源流上线联动：启动所有以该流为源、已启用但未运行的转推任务。
-//
-// ZLM 的 addStreamPusherProxy 要求源流在线才能创建；源离线期间启动会失败，
-// 由本方法在源上线时（on_stream_changed 钩子）自动补拉起。
-func (s *ForwardService) StartBySource(app, stream string) {
-	list, err := s.repo.ListBySource(app, stream)
+// SyncBySource 根据源流上下线事件恢复转推，或清除已经消失的 RTMP 代理。
+func (s *ForwardService) SyncBySource(ev *zlm.StreamChangedEvent) {
+	if !ev.Regist && ev.Schema != "rtmp" {
+		return
+	}
+	list, err := s.repo.ListBySource(ev.App, ev.Stream)
 	if err != nil {
 		return
 	}
+	participates := func(f *models.StreamForward) bool {
+		if f.SrcApp != ev.App || f.SrcStream != ev.Stream {
+			return false
+		}
+		if usesFFmpeg(f) {
+			return ev.Regist
+		}
+		return ev.Schema == "rtmp" && f.SrcVhost == ev.Vhost
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s.reconcileForwards(ctx, list, participates, func(*models.StreamForward) bool { return ev.Regist })
+}
+
+// EnsureRunning 在事件缺失或代理被移除时定期同步并恢复转推。
+func (s *ForwardService) EnsureRunning(ctx context.Context) {
+	list, err := s.repo.ListEnabled()
+	if err != nil || len(list) == 0 {
+		return
+	}
+	mediaList, err := s.zlmClient.GetMediaList(ctx, "", "", "", "")
+	if err != nil {
+		return
+	}
+	type source struct{ vhost, app, stream string }
+	rtmpOnline := make(map[source]bool)
+	ffmpegOnline := make(map[string]bool)
+	for _, m := range mediaList {
+		if m.Schema == "rtmp" {
+			rtmpOnline[source{m.Vhost, m.App, m.Stream}] = true
+		}
+		if m.App == s.cfg.ZLM.App {
+			ffmpegOnline[m.App+"/"+m.Stream] = true
+		}
+	}
+	online := func(f *models.StreamForward) bool {
+		if usesFFmpeg(f) {
+			return ffmpegOnline[f.SrcApp+"/"+f.SrcStream]
+		}
+		return rtmpOnline[source{f.SrcVhost, f.SrcApp, f.SrcStream}]
+	}
+	s.reconcileForwards(ctx, list, func(*models.StreamForward) bool { return true }, online)
+}
+
+func (s *ForwardService) reconcileForwards(ctx context.Context, list []models.StreamForward, participates, online func(*models.StreamForward) bool) {
 	for i := range list {
 		f := &list[i]
-		if f.Status != 1 || f.RunStatus == "running" {
-			continue
+		if ctx.Err() != nil {
+			return
 		}
-		if err := s.Start(f.ID); err != nil {
-			logger.Warn("源上线联动启动转推失败 id=%d: %v", f.ID, err)
-		} else {
-			logger.Info("源流上线，联动启动转推: id=%d %s/%s -> %s", f.ID, f.SrcApp, f.SrcStream, f.DstURL)
+		if shouldReconcileForward(f, participates, online) {
+			if err := s.reconcileForward(ctx, f.ID, participates, online); err != nil {
+				logger.Warn("同步转推任务失败 id=%d: %v", f.ID, err)
+			}
 		}
 	}
 }
 
-// EnsureRunning 周期兜底：启用中但未运行的任务，若源流当前在线则自动拉起。
-//
-// 覆盖场景：服务重启恢复时源流恰好离线导致失败，之后源上线但无新的 regist 事件触发联动。
-func (s *ForwardService) EnsureRunning(ctx context.Context) {
-	list, err := s.repo.ListEnabled()
+func shouldReconcileForward(f *models.StreamForward, participates, online func(*models.StreamForward) bool) bool {
+	if f.Status != 1 || !participates(f) {
+		return false
+	}
+	if f.RunStatus == "running" {
+		return !usesFFmpeg(f) && f.ZLMKey != "ffmpeg"
+	}
+	return online(f)
+}
+
+func (s *ForwardService) reconcileForward(ctx context.Context, id uint64, participates, online func(*models.StreamForward) bool) error {
+	defer lockForward(id)()
+	f, err := s.repo.GetByID(id)
 	if err != nil {
-		return
+		return err
 	}
-	// 过滤出需要拉起的任务
-	pending := make([]*models.StreamForward, 0, len(list))
-	for i := range list {
-		if list[i].RunStatus != "running" {
-			pending = append(pending, &list[i])
+	if ctx.Err() != nil || !shouldReconcileForward(f, participates, online) {
+		return nil
+	}
+	if f.RunStatus == "running" {
+		if f.ZLMKey != "" {
+			exists, err := s.zlmClient.HasStreamPusherProxy(ctx, f.ZLMKey)
+			if err != nil || exists {
+				return err
+			}
 		}
-	}
-	if len(pending) == 0 {
-		return
-	}
-	// 查 ZLM 在线流
-	mediaList, err := s.zlmClient.GetMediaList(ctx, "", "", s.cfg.ZLM.App, "")
-	if err != nil {
-		return
-	}
-	online := make(map[string]bool, len(mediaList))
-	for _, m := range mediaList {
-		online[m.App+"/"+m.Stream] = true
-	}
-	for _, f := range pending {
-		if !online[f.SrcApp+"/"+f.SrcStream] {
-			continue
+		if err := s.repo.ClearMissingProxy(id); err != nil {
+			return err
 		}
-		if err := s.Start(f.ID); err != nil {
-			logger.Warn("兜底拉起转推任务失败 id=%d: %v", f.ID, err)
-		} else {
-			logger.Info("源流在线，兜底拉起转推任务: id=%d %s/%s -> %s", f.ID, f.SrcApp, f.SrcStream, f.DstURL)
-		}
+		logger.Info("转推代理已移除，等待或恢复转推: id=%d", id)
 	}
+	if online(f) {
+		return s.start(f)
+	}
+	return nil
 }
 
 // RestoreAll 在应用启动后恢复所有启用的转推流任务。
