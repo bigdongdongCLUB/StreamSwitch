@@ -42,10 +42,24 @@ jobs:
         working-directory: app/backend
         run: go vet ./... && go test ./...
 
+      - name: 缓存转推组件与对应源码
+        id: forward-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/forward
+          key: forward-${{ matrix.runner }}-${{ hashFiles('packaging/build-forward-ffmpeg.sh') }}
+
+      - name: 编译转推专用 FFmpeg
+        if: steps.forward-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q gcc make pkg-config libssl-dev xz-utils
+          bash packaging/build-forward-ffmpeg.sh "$RUNNER_TEMP/forward"
+
       - name: 编译 livems
         working-directory: app/backend
         run: |
-          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.Version=${{ steps.ver.outputs.version }}" -o "$RUNNER_TEMP/livems" ./cmd/server
+          cp "$RUNNER_TEMP/forward/ffmpeg-forward" internal/service/
+          CGO_ENABLED=0 go build -tags forwardffmpeg -trimpath -ldflags "-s -w -X main.Version=${{ steps.ver.outputs.version }}" -o "$RUNNER_TEMP/livems" ./cmd/server
           "$RUNNER_TEMP/livems" -version
 
       - name: 缓存 ZLMediaKit
@@ -70,7 +84,7 @@ jobs:
 
       - name: 打包
         run: |
-          bash packaging/build-package.sh ${{ matrix.arch }} "${{ steps.ver.outputs.version }}" "$RUNNER_TEMP/livems" "$RUNNER_TEMP/MediaServer" dist
+          bash packaging/build-package.sh ${{ matrix.arch }} "${{ steps.ver.outputs.version }}" "$RUNNER_TEMP/livems" "$RUNNER_TEMP/MediaServer" dist "$RUNNER_TEMP/forward"
           ldd "$RUNNER_TEMP/MediaServer" | grep -E 'ssl|crypto|stdc'
 
       - uses: actions/upload-artifact@v4

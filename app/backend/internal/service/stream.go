@@ -167,10 +167,9 @@ func (s *StreamService) Delete(id uint64) error {
 	// 清理关联的转推任务
 	forwards, _ := s.forwardRepo.ListBySource(st.App, st.Stream)
 	for _, f := range forwards {
-		if f.ZLMKey != "" {
-			_ = s.zlmClient.DelStreamPusherProxy(ctx, f.ZLMKey)
+		if err := NewForwardService(s.cfg).Delete(f.ID); err != nil {
+			return err
 		}
-		_ = s.forwardRepo.Delete(f.ID)
 	}
 	// 清理关联的拉流代理
 	proxies, _, _ := s.proxyRepo.List(1, 1000, st.Stream, 1)

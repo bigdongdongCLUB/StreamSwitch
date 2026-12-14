@@ -1,13 +1,13 @@
 // 转推流任务管理
 
 import { api } from '../api.js'
-import { fmtTime } from '../utils.js'
+import { fmtTime, fmtBytes } from '../utils.js'
 import { store } from '../store.js'
 
-const { ref, reactive, onMounted } = Vue
+const { ref, reactive, onMounted, onUnmounted } = Vue
 
-const runStatusTag = (s) => ({ running: 'success', failed: 'danger', stopped: 'info', idle: 'info' }[s] || 'info')
-const runStatusText = (s) => ({ running: '运行中', failed: '失败', stopped: '已停止', idle: '空闲' }[s] || s)
+const runStatusTag = (s) => ({ running: 'success', unknown: 'warning', connecting: 'warning', reconnecting: 'warning', failed: 'danger', stopped: 'info', idle: 'info' }[s] || 'info')
+const runStatusText = (s) => ({ running: '运行中', unknown: '监测异常', connecting: '连接中', reconnecting: '重连中', failed: '连接失败', stopped: '已停止', idle: '等待源流' }[s] || s)
 
 // 转推平台模板：
 //   server 固定地址的平台直接预填（用户只需补 Stream Key）；
@@ -18,7 +18,7 @@ const PLATFORMS = [
   {
     key: 'youtube', name: 'YouTube Live', server: 'rtmp://a.rtmp.youtube.com/live2/', schema: 'rtmp',
     guide: 'Stream Key 获取：YouTube Studio → 直播 → 直播控制面板 →「流密钥」。备用服务器 b.rtmp.youtube.com。',
-    spec: 'H264 + AAC；最高 4K60 / 51 Mbps；也支持 RTMPS（443）',
+    spec: 'H.264 / H.265 / AV1 + AAC，支持 RTMPS。H.265 和 AV1 自动使用增强型 RTMP。',
   },
   {
     key: 'twitch', name: 'Twitch', server: 'rtmp://live.twitch.tv/app/', schema: 'rtmp',
@@ -60,20 +60,44 @@ export default {
     const total = ref(0)
     const query = reactive({ page: 1, page_size: 20, keyword: '', status: '' })
 
-    const load = async () => {
-      loading.value = true
+    const stale = ref(false)
+    const channelName = key => ({ zlm: 'ZLM', ffmpeg: 'FFmpeg', 'ffmpeg-hevc': 'HEVC · 增强型', 'ffmpeg-av1': 'AV1 · 增强型' }[key] || '待检测')
+    const rate = bps => bps >= 1e6 ? (bps / 1e6).toFixed(2) + ' Mbps' : ((bps || 0) / 1000).toFixed(1) + ' kbps'
+    const destination = url => {
+      try { return new URL(url).host } catch { return '无效地址' }
+    }
+    let seq = 0
+    let pending = false
+    let timer
+    const load = async (quiet = false) => {
+      if (quiet === true && (pending || document.hidden)) return
+      const id = ++seq
+      pending = true
+      if (quiet !== true) loading.value = true
       try {
         const d = await api.listForwards({ ...query })
+        if (id !== seq) return
         list.value = d.list || []
         total.value = d.total
+        stale.value = false
       } catch (e) {
-        ElementPlus.ElMessage.error(e.message)
+        if (id === seq) stale.value = true
       } finally {
-        loading.value = false
+        if (id === seq) { loading.value = false; pending = false }
       }
     }
     const search = () => { query.page = 1; load() }
-    onMounted(load)
+    const poll = () => load(true)
+    onMounted(() => {
+      load()
+      timer = setInterval(poll, 2000)
+      document.addEventListener('visibilitychange', poll)
+    })
+    onUnmounted(() => {
+      ++seq
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', poll)
+    })
 
     // ---------- 新增/编辑 ----------
     const dlgVisible = ref(false)
@@ -145,7 +169,7 @@ export default {
       dlgLoading.value = true
       const body = {
         name: form.name, src_app: form.src_app, src_stream: form.src_stream, src_vhost: form.src_vhost,
-        dst_url: form.dst_url, schema: form.schema, status: form.status,
+        dst_url: form.dst_url, schema: /^rtmps:\/\//i.test(form.dst_url.trim()) ? 'rtmps' : 'rtmp', status: form.status,
         retry_count: form.retry_count, timeout_sec: form.timeout_sec,
       }
       try {
@@ -168,7 +192,7 @@ export default {
     const toggle = async (row) => {
       try {
         await api.toggleForward(row.id)
-        ElementPlus.ElMessage.success(row.status === 1 ? '任务已停止' : '任务已启动')
+        ElementPlus.ElMessage.success(row.status === 1 ? '任务已停止' : '任务已启用')
         load()
       } catch (e) {
         ElementPlus.ElMessage.error(e.message)
@@ -193,7 +217,7 @@ export default {
     const showError = (row) => { errText.value = row.last_error || '无'; errVisible.value = true }
 
     return {
-      store, loading, list, total, query, load, search, fmtTime, runStatusTag, runStatusText,
+      store, loading, stale, fmtBytes, channelName, rate, destination, list, total, query, load, search, fmtTime, runStatusTag, runStatusText,
       dlgVisible, dlgMode, dlgLoading, formRef, form, rules, openCreate, openEdit, submitForm,
       toggle, remove, errVisible, errText, showError,
       PLATFORMS, platform, currentPlatform, onPlatformChange, onSchemaChange,
@@ -214,29 +238,44 @@ export default {
         <el-button v-if="store.has('forward:create')" type="primary" icon="Plus" @click="openCreate">新增转推</el-button>
       </div>
 
-      <el-table :data="list" v-loading="loading" size="small" border>
-        <el-table-column prop="id" label="ID" width="60" />
-        <el-table-column prop="name" label="任务名称" min-width="110" show-overflow-tooltip />
-        <el-table-column label="源流" min-width="120">
-          <template #default="{ row }"><span class="mono">{{ row.src_app }}/{{ row.src_stream }}</span></template>
+      <el-alert v-if="stale" type="warning" title="实时数据更新失败，以下为上次采样结果" :closable="false" show-icon />
+      <div class="text-gray" style="font-size:12px;margin:0 0 12px">每 2 秒刷新 · 码率和流量来自发送端，平台实际收流请在目标平台确认。</div>
+      <el-table :data="list" row-key="id" v-loading="loading" size="small" border>
+        <el-table-column label="任务 / 源流" min-width="146" show-overflow-tooltip>
+          <template #default="{ row }">
+            <b>{{ row.name }}</b> <span class="text-gray">#{{ row.id }}</span>
+            <div class="mono">{{ row.src_app }}/{{ row.src_stream }}</div>
+          </template>
         </el-table-column>
-        <el-table-column prop="dst_url" label="目标地址" min-width="220" show-overflow-tooltip>
-          <template #default="{ row }"><span class="mono">{{ row.dst_url }}</span></template>
+        <el-table-column label="目标 / 链路" min-width="155" show-overflow-tooltip>
+          <template #default="{ row }">
+            {{ destination(row.dst_url) }}
+            <div class="text-gray">{{ row.schema.toUpperCase() }} · {{ channelName(row.channel) }}</div>
+          </template>
         </el-table-column>
-        <el-table-column prop="schema" label="协议" width="80" align="center" />
-        <el-table-column label="运行状态" width="90" align="center">
+        <el-table-column label="运行状态" width="105" align="center">
           <template #default="{ row }">
             <el-tag :type="runStatusTag(row.run_status)" size="small">{{ runStatusText(row.run_status) }}</el-tag>
+            <div v-if="row.no_output_since && row.run_status !== 'unknown'" class="text-danger">无有效输出</div>
           </template>
         </el-table-column>
-        <el-table-column label="重试" width="80" align="center">
+        <el-table-column label="实时码率 / 累计发送" min-width="142" align="right">
           <template #default="{ row }">
-            <span :class="{ 'text-danger': row.retry_times > 0 }">{{ row.retry_times }}</span>
-            <span class="text-gray">/{{ row.retry_count < 0 ? '∞' : row.retry_count }}</span>
+            <b class="mono">{{ rate(row.bitrate_bps) }}</b>
+            <div class="mono text-gray">{{ fmtBytes(row.total_bytes) }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="最后活跃" min-width="150">
-          <template #default="{ row }">{{ fmtTime(row.last_active_at) }}</template>
+        <el-table-column label="累计重试" width="92" align="center">
+          <template #default="{ row }">
+            {{ row.retry_times }}
+            <div v-if="row.retry_count >= 0" class="text-gray">本轮 {{ row.retry_streak }}/{{ row.retry_count }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="最近错误 / 最后有效输出" min-width="192" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span :class="row.last_error && row.run_status !== 'running' ? 'text-danger' : 'text-gray'">{{ row.last_error || '—' }}</span>
+            <div>{{ fmtTime(row.last_active_at) }}</div>
+          </template>
         </el-table-column>
         <el-table-column label="启用" width="70" align="center">
           <template #default="{ row }">

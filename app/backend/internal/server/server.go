@@ -32,9 +32,10 @@ var Version = "dev"
 
 // Server 应用服务器。
 type Server struct {
-	cfg    *config.Config
-	engine *gin.Engine
-	http   *http.Server
+	stopForwards func()
+	cfg          *config.Config
+	engine       *gin.Engine
+	http         *http.Server
 }
 
 // New 创建应用服务器并注册所有路由。
@@ -187,6 +188,7 @@ func (s *Server) registerRoutes() {
 
 			// 转推流
 			authed.GET("/forwards", middleware.RequirePermission(perm, "forward:list"), forwardH.List)
+			authed.GET("/forwards/alerts", middleware.RequirePermission(perm, "forward:list"), forwardH.Alerts)
 			authed.GET("/forwards/:id", middleware.RequirePermission(perm, "forward:list"), forwardH.Get)
 			authed.POST("/forwards", middleware.RequirePermission(perm, "forward:create"), forwardH.Create)
 			authed.PUT("/forwards/:id", middleware.RequirePermission(perm, "forward:update"), forwardH.Update)
@@ -400,6 +402,7 @@ func (s *Server) Run() error {
 
 // startBackgroundJobs 启动后台周期任务。
 func (s *Server) startBackgroundJobs() {
+	s.stopForwards = service.NewForwardService(s.cfg).Monitor()
 	// 定期与 ZLMediaKit 同步流状态
 	syncSecs := s.cfg.ZLM.SyncSecs
 	if syncSecs <= 0 {
@@ -415,9 +418,6 @@ func (s *Server) startBackgroundJobs() {
 			if err := streamSvc.SyncFromZLM(ctx); err != nil {
 				logger.Warn("同步 ZLMediaKit 流状态失败: %v", err)
 			}
-			// 转推任务兜底：源在线但未运行的任务自动拉起
-			forwardSvc := service.NewForwardService(s.cfg)
-			forwardSvc.EnsureRunning(ctx)
 			cancel()
 		}
 	}()
@@ -450,6 +450,9 @@ func (s *Server) Shutdown() error {
 			logger.Error("HTTP 服务关闭异常: %v", err)
 		}
 	}
+	if s.stopForwards != nil {
+		s.stopForwards()
+	}
 	database.Close()
 	logger.Info("服务已退出")
 	return nil
@@ -468,9 +471,6 @@ func RestoreTasks(cfg *config.Config) {
 	// 恢复拉流代理任务
 	proxySvc := service.NewProxyService(cfg)
 	proxySvc.RestoreAll()
-	// 恢复转推流任务
-	forwardSvc := service.NewForwardService(cfg)
-	forwardSvc.RestoreAll()
 	// 检查 ZLMediaKit 连通性
 	zlmClient := zlm.New(cfg.ZLM)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

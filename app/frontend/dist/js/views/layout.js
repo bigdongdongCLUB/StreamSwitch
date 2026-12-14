@@ -4,7 +4,7 @@ import { api, setToken } from '../api.js'
 import { store } from '../store.js'
 import SystemUpgrade from './upgrade.js'
 
-const { ref, computed, watch } = Vue
+const { ref, computed, watch, onMounted, onUnmounted } = Vue
 const { useRouter, useRoute } = VueRouter
 
 export default {
@@ -43,6 +43,31 @@ export default {
 
     const activeMenu = computed(() => route.path)
     const pageTitle = computed(() => route.meta.title || '')
+
+    const alarms = ref([])
+    const stale = ref(false)
+    let polling = false
+    let timer
+    const refreshAlarms = async () => {
+      if (polling || document.hidden || !store.has('forward:list')) return
+      polling = true
+      try {
+        alarms.value = await api.forwardAlerts() || []
+        stale.value = false
+      } catch { stale.value = true } finally { polling = false }
+    }
+    onMounted(() => {
+      refreshAlarms()
+      timer = setInterval(refreshAlarms, 5000)
+      document.addEventListener('visibilitychange', refreshAlarms)
+    })
+    onUnmounted(() => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', refreshAlarms)
+    })
+    const alarmText = computed(() => alarms.value.slice(0, 3).map(a =>
+      '#' + a.id + ' ' + a.name + (a.status === 'idle' ? '（源流离线）' : '')
+    ).join('、') + (alarms.value.length > 3 ? ' 等' : ''))
 
     // ---- 退出登录 ----
     const logout = async () => {
@@ -100,7 +125,7 @@ export default {
     }
 
     return {
-      store, collapsed, menus, activeMenu, pageTitle,
+      alarms, alarmText, stale, store, collapsed, menus, activeMenu, pageTitle,
       mobileMenuOpen, toggleMenu,
       logout, onUserCommand,
       pwdVisible, pwdForm, pwdLoading, pwdFormRef, pwdRules, submitPwd,
@@ -151,6 +176,12 @@ export default {
         </el-header>
 
         <el-main class="layout-main">
+          <el-alert v-if="alarms.length" type="error" show-icon effect="dark" :closable="false"
+                    style="margin-bottom:12px" :title="alarms.length + ' 路转推已连续至少 15 秒未检测到有效输出'">
+            {{ alarmText }}
+            <router-link v-if="activeMenu !== '/forwards'" style="color:inherit;text-decoration:underline" to="/forwards">查看转推详情</router-link>
+          </el-alert>
+          <el-alert v-if="stale" type="warning" title="转推告警更新失败，当前信息可能已过期" :closable="false" style="margin-bottom:12px" />
           <router-view />
         </el-main>
       </el-container>

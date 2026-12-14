@@ -127,6 +127,13 @@ RTMPS 由 Nginx 的 stream 模块在 RTMPS 端口（默认 1936）完成 TLS 握
 
 HTTP-FLV 加载失败时，如果有 HLS 地址，播放器会自动切换一次。已启用 HLS 加密的预览只使用加密地址。切换协议不会改变视频编码。
 
+### 转推监测与增强型 RTMP
+
+- H.264 转推到普通 RTMP 时使用 ZLMediaKit。RTMPS 固定使用 FFmpeg。检测到 H.265 或 AV1 时，两种协议均使用专用 FFmpeg 转封装为增强型 RTMP（`hvc1` / `av01`）。音视频直接复制，旧式 H.265（CodecID 12）无需修改推流端。目标平台仍需支持相应编码，不会自动降级为 H.264。
+- 后台约每 2 秒采样一次。同一连接连续两次发送量增长才显示“运行中”。中断后自动重连，达到本轮重试上限或连续 15 秒无有效输出时显示“连接失败”。无限重试任务会继续尝试，恢复后自动清除告警。重试上限为 0 表示不重试，-1 表示不限。
+- 有转推查看权限的用户在面板各页都能看到持续无输出告警。源流离线时显示“等待源流”，中途断流会告警，首次等待开播或手动停用不告警。监测接口不可用时标注“监测异常”。
+- 码率按发送字节差和实际采样间隔计算。ZLM 使用连接发送计数，FFmpeg 使用输出封装字节。累计流量和累计重试保存在任务中，短于采样周期的连接可能漏计部分流量。平台是否接收并解码需在平台侧确认。
+
 ## 开发与构建
 
 ```
@@ -137,13 +144,17 @@ install.sh          一键部署脚本
 tools/              运维诊断与测试脚本（读取 tools/.env.local，见 .env.example）
 ```
 
-- **发布**：推送 `v*` 标签后，GitHub Actions 分别在 x86_64 与 ARM64 上编译 livems 与 ZLMediaKit 并打包，随后在全新的 Ubuntu 22.04 / 24.04（x86_64）与 Ubuntu 22.04（ARM64）上自动执行「安装 → 注册首个管理员 → 推流播放（RTMP / RTMPS）→ 换证书 → 重置密码 → 改端口 → 升级 → 关闭 RTMPS → 卸载」全流程测试，全部通过才发布 Release。
+- **发布**：推送 `v*` 标签后，GitHub Actions 分别在 x86_64 与 ARM64 上编译 livems、转推专用 FFmpeg 与 ZLMediaKit 并打包，随后在全新的 Ubuntu 22.04 / 24.04（x86_64）与 Ubuntu 22.04（ARM64）上自动执行「安装 → 注册首个管理员 → 推流播放（RTMP / RTMPS）→ 换证书 → 重置密码 → 改端口 → 升级 → 关闭 RTMPS → 卸载」全流程测试，全部通过才发布 Release。
   Release 说明取自标签说明，发布时把本版更新内容写进标签：`git tag -a v1.2.0 -F 更新说明.md && git push origin v1.2.0`（说明用 Markdown，安装方法会自动附在后面）。
 - **本地打包**：
   ```bash
-  (cd app/backend && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags "-s -w -X main.Version=1.1.0" -o /tmp/livems ./cmd/server)
-  bash packaging/build-package.sh arm64 1.1.0 /tmp/livems /path/to/MediaServer dist
+  # 在目标架构的 Ubuntu 上执行，需 gcc、make、pkg-config、libssl-dev、xz-utils 和 curl
+  bash packaging/build-forward-ffmpeg.sh /tmp/forward
+  cp /tmp/forward/ffmpeg-forward app/backend/internal/service/
+  (cd app/backend && CGO_ENABLED=0 go build -tags forwardffmpeg -ldflags "-s -w -X main.Version=1.1.0" -o /tmp/livems ./cmd/server)
+  bash packaging/build-package.sh arm64 1.1.0 /tmp/livems /path/to/MediaServer dist /tmp/forward
   ```
+  正式包内置 FFmpeg 8.1.1，首次转推时释放到后端程序同目录，制播继续使用原有系统 FFmpeg。对应源码、许可与构建脚本在安装包的 `third-party/ffmpeg` 目录。未指定构建标签的开发环境使用 `studio.ffmpeg_path`，增强型转推要求该程序为 FFmpeg 8.1 及以上。
 - **后端命令行**：`livems -migrate`（仅建表/升级）、`livems -list-users`、`livems -reset-password -user <用户名>`（密码经环境变量 `LIVEMS_NEW_PASSWORD` 传入）、`livems -version`。
 
 ## 版本更新

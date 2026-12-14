@@ -126,7 +126,8 @@ export const api = {
   deleteProxy: (id) => del(`/proxies/${id}`),
 
   // ---- 转推流 ----
-  listForwards: (params) => get('/forwards', params),
+  forwardAlerts: () => request('GET', '/forwards/alerts', { timeout: 8000 }),
+  listForwards: (params) => request('GET', '/forwards', { params, timeout: 8000 }),
   getForward: (id) => get(`/forwards/${id}`),
   createForward: (body) => post('/forwards', body),
   updateForward: (id, body) => put(`/forwards/${id}`, body),

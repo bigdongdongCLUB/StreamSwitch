@@ -129,7 +129,7 @@ func (s *HookService) HandlePlay(ev *zlm.PlayEvent) zlm.HookReply {
 	// 校验令牌
 	ok, reason := s.authSvc.Verify(token, ev.IP, ev.App, ev.Stream, format)
 	if !ok {
-		logger.Warn("on_play 拒绝: %s app=%s stream=%s ip=%s schema=%s format=%s params=%s", reason, ev.App, ev.Stream, ev.IP, ev.Schema, format, ev.Params)
+		logger.Warn("on_play 拒绝: %s app=%s stream=%s ip=%s schema=%s format=%s", reason, ev.App, ev.Stream, ev.IP, ev.Schema, format)
 		return zlm.Deny(reason)
 	}
 	return zlm.Allow()

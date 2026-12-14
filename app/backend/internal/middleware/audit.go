@@ -178,7 +178,7 @@ func maskSensitiveParams(raw string) string {
 func maskMap(m map[string]any) {
 	sensitive := map[string]bool{
 		"password": true, "old_password": true, "new_password": true,
-		"push_key": true, "key": true, "secret": true, "token": true,
+		"dst_url": true, "push_key": true, "key": true, "secret": true, "token": true,
 	}
 	for k, v := range m {
 		if sensitive[strings.ToLower(k)] {

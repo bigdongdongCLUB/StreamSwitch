@@ -9,7 +9,6 @@ package zlm
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -307,24 +306,21 @@ func (c *Client) DelStreamPusherProxy(ctx context.Context, key string) error {
 	return c.do(ctx, "/index/api/delStreamPusherProxy", params, nil)
 }
 
-// HasStreamPusherProxy 查询代理是否仍存在，包含正在由 ZLM 重试的代理。
-func (c *Client) HasStreamPusherProxy(ctx context.Context, key string) (bool, error) {
-	const notFound = -500
-	err := c.do(ctx, "/index/api/getProxyPusherInfo", url.Values{"key": {key}}, nil)
-	var apiErr *APIError
-	if errors.As(err, &apiErr) && apiErr.Code == notFound {
-		return false, nil
-	}
-	return err == nil, err
+// PusherStats 仅解析发送端指标，不保存包含流密钥的目标 URL。
+type PusherStats struct {
+	Key        string `json:"key"`
+	Status     int    `json:"status"`
+	Republish  int    `json:"rePublishCount"`
+	TotalBytes int64  `json:"totalBytes"`
 }
 
 // ListStreamPusherProxy 列出 ZLM 中当前的转推流任务。
-func (c *Client) ListStreamPusherProxy(ctx context.Context, key string) ([]map[string]any, error) {
+func (c *Client) ListStreamPusherProxy(ctx context.Context, key string) ([]PusherStats, error) {
 	params := url.Values{}
 	if key != "" {
 		params.Set("key", key)
 	}
-	var list []map[string]any
+	var list []PusherStats
 	if err := c.do(ctx, "/index/api/listStreamPusherProxy", params, &list); err != nil {
 		return nil, err
 	}

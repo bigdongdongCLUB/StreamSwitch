@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 打包发布包：packaging/build-package.sh <amd64|arm64> <版本号> <livems 二进制> <MediaServer 二进制> [输出目录]
+# 打包发布包：packaging/build-package.sh <amd64|arm64> <版本号> <livems 二进制> <MediaServer 二进制> [输出目录] [转推组件目录]
 # 产物：<输出目录>/streamswitch-linux-<arch>.tar.gz 及 .sha256
 set -euo pipefail
 export COPYFILE_DISABLE=1   # macOS 打包时不写入 ._* 扩展属性文件
@@ -15,6 +15,10 @@ find "$PKG/web" \( -name '.DS_Store' -o -name '._*' \) -delete
 cp "$ROOT/app/backend/assets/fonts/NotoSansSC-Regular.otf" "$PKG/assets/fonts/"
 cp "$ROOT/packaging/zlm.ini" "$PKG/templates/zlm.ini"
 install -m 755 "$ROOT/install.sh" "$PKG/install.sh"
+if [[ -n ${6:-} ]]; then
+  mkdir -p "$PKG/third-party/ffmpeg"
+  cp "$6"/ffmpeg-*.tar.xz "$6"/COPYING.* "$6"/LICENSE.md "$ROOT/packaging/build-forward-ffmpeg.sh" "$PKG/third-party/ffmpeg/"
+fi
 cp "$ROOT/README.md" "$PKG/README.md"
 echo "$VERSION" > "$PKG/VERSION"
 echo "$ARCH" > "$PKG/ARCH"

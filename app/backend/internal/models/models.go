@@ -76,9 +76,22 @@ type StreamForward struct {
 	RetryTimes    int    `json:"retry_times"`
 	LastError     string `json:"last_error"`
 	LastActiveAt  int64  `json:"last_active_at"`
+	Bitrate       int64  `json:"bitrate_bps"`
+	TotalBytes    int64  `json:"total_bytes"`
+	NoOutputSince int64  `json:"no_output_since"`
+	Channel       string `json:"channel"`
+	RetryStreak   int    `json:"retry_streak"`
 	CreatedBy     uint64 `json:"created_by"`
 	CreatedAt     int64  `json:"created_at"`
 	UpdatedAt     int64  `json:"updated_at"`
+}
+
+// ForwardAlert 面板告警摘要。
+type ForwardAlert struct {
+	ID     uint64 `json:"id"`
+	Name   string `json:"name"`
+	Since  int64  `json:"since"`
+	Status string `json:"status"`
 }
 
 // PlayDomain 播放域名实体，对应表 play_domain。

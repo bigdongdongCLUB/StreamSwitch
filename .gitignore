@@ -32,3 +32,4 @@ arm64/MediaServer-arm64
 *.log
 .legacy/
 /dist/
+/app/backend/internal/service/ffmpeg-forward

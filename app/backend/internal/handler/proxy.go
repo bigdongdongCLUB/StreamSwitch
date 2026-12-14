@@ -259,3 +259,13 @@ func (h *ForwardHandler) Delete(c *gin.Context) {
 	}
 	response.OKMsg(c, "删除成功", nil)
 }
+
+// Alerts 返回跨分页的转推告警。
+func (h *ForwardHandler) Alerts(c *gin.Context) {
+	alerts, err := h.forwardSvc.Alerts()
+	if err != nil {
+		response.ServerError(c, "查询转推告警失败")
+		return
+	}
+	response.OK(c, alerts)
+}
