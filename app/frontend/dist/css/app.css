@@ -73,7 +73,27 @@ html, body {
   box-shadow: 0 0 8px #f56c6c;
   flex: none;
 }
-.layout-aside .el-menu { border-right: none; flex: 1; }
+.layout-aside .layout-logo { flex-shrink: 0; }
+.layout-aside .el-menu { border-right: none; flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.layout-version {
+  color: #b8c4cf;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  padding: 12px 15px;
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  font-size: 12px;
+}
+.layout-version-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.layout-version-compact { flex-direction: column; padding-inline: 4px; }
+.layout-version-compact .layout-version-value { max-width: 100%; }
+.layout-upgrade-button.el-button { color: #9ecaff; font-size: 12px; }
+.layout-upgrade-button .el-icon + span { margin-left: 4px; }
+.upgrade-versions { display: grid; grid-template-columns: auto 1fr; gap: 10px 18px; margin: 0 0 16px; }
+.upgrade-versions dd { margin: 0; font-weight: 600; }
 
 .layout-header {
   height: 60px;

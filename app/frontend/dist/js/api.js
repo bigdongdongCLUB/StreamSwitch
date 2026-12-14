@@ -5,8 +5,8 @@ const BASE = '/api/v1'
 export function getToken() { return localStorage.getItem('livems_token') || '' }
 export function setToken(t) { t ? localStorage.setItem('livems_token', t) : localStorage.removeItem('livems_token') }
 
-async function request(method, path, { params, body } = {}) {
-  let url = BASE + path
+async function request(method, path, { params, body, base = BASE, timeout } = {}) {
+  let url = base + path
   if (params) {
     const qs = new URLSearchParams()
     for (const [k, v] of Object.entries(params)) {
@@ -24,6 +24,7 @@ async function request(method, path, { params, body } = {}) {
     resp = await fetch(url, {
       method,
       headers,
+      signal: timeout && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(timeout) : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     })
   } catch (e) {
@@ -196,6 +197,10 @@ export const api = {
   listTaskErrors: (params) => get('/task-errors', params),
 
   // ---- 系统设置 ----
+  health: () => request('GET', '/health', { base: '', timeout: 8000 }),
+  checkUpgrade: () => request('GET', '/system/upgrade/check', { timeout: 12000 }),
+  upgradeStatus: () => request('GET', '/system/upgrade/status', { timeout: 8000 }),
+  startUpgrade: (target_version) => request('POST', '/system/upgrade', { body: { target_version }, timeout: 25000 }),
   getIngress: () => get('/settings/ingress'),
   saveIngress: (body) => put('/settings/ingress', body),
 

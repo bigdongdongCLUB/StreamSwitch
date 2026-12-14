@@ -1,0 +1,82 @@
+--- a/src/demux/av1-parser.ts
++++ b/src/demux/av1-parser.ts
+@@ -117,7 +117,6 @@
+                     if ((value & 0x80) === 0) { break; }
+                 }
+             }
+-            console.log(type);
+
+             if (type === 1) { // OBU_SEQUENCE_HEADER
+                 meta = {
+@@ -240,8 +239,8 @@
+         let delta_frame_id_length_minus_2: number | undefined = undefined;
+         let additional_frame_id_length_minus_1: number | undefined = undefined;
+         if (frame_id_numbers_present_flag) {
+-            let delta_frame_id_length_minus_2 = gb.readBits(4);
+-            let additional_frame_id_length_minus_1 = gb.readBits(4);
++            delta_frame_id_length_minus_2 = gb.readBits(4);
++            additional_frame_id_length_minus_1 = gb.readBits(3);
+         }
+
+         let SELECT_SCREEN_CONTENT_TOOLS = 2;
+@@ -461,7 +460,7 @@
+             if (show_frame && sequence_header.decoder_model_info_present_flag && !sequence_header.equal_picture_interval) {
+                 // decoder model info
+             }
+-            if (!show_frame) {
++            if (show_frame) {
+                 showable_frame = frame_type !== KEY_FRAME;
+             } else {
+                 showable_frame = gb.readBool();
+@@ -525,7 +524,7 @@
+         if (!(frame_type === SWITCH_FRAME || (frame_type == KEY_FRAME && show_frame))) {
+             refresh_frame_flags = gb.readBits(8);
+         }
+-        if (keyframe || refresh_frame_flags !== allFrames) {
++        if (!keyframe || refresh_frame_flags !== allFrames) {
+             if (error_resilient_mode && sequence_header.enable_order_hint) {
+                 for (let i = 0; i < NUM_REF_FRAMES; i++) {
+                     gb.readBits(sequence_header.order_hint_bits);
+@@ -578,10 +577,8 @@
+         let RenderWidth = UpscaledWidth;
+         let RenderHeight = FrameHeight;
+         if (render_and_frame_size_different) {
+-            let render_width_bits = gb.readBits(16) + 1;
+-            let render_height_bits = gb.readBits(16) + 1;
+-            RenderWidth = gb.readBits(render_width_bits) + 1;
+-            RenderHeight = gb.readBits(render_height_bits) + 1;
++            RenderWidth = gb.readBits(16) + 1;
++            RenderHeight = gb.readBits(16) + 1;
+         }
+
+         return {
+--- a/src/demux/flv-demuxer.js
++++ b/src/demux/flv-demuxer.js
+@@ -1160,6 +1160,9 @@
+         } else {
+             let packetType = spec & 0b00001111;
+             let fourcc = String.fromCharCode(... (new Uint8Array(arrayBuffer, dataOffset, dataSize)).slice(1, 5));
++
++            // Enhanced RTMP video metadata (e.g. colorInfo) is not a coded frame.
++            if (packetType === 4) return;
+
+             if (fourcc === 'hvc1') { // HEVC
+                 this._parseEnhancedHEVCVideoPacket(arrayBuffer, dataOffset + 5, dataSize - 5, tagTimestamp, tagPosition, frameType, packetType);
+@@ -1797,7 +1800,6 @@
+                 this._onError(DemuxErrors.FORMAT_ERROR, 'Flv: Invalid AV1 VideoData');
+                 return;
+             }
+-            console.log(config);
+             meta.codecWidth = config.codec_size.width;
+             meta.codecHeight = config.codec_size.height;
+             meta.presentWidth = config.present_size.width;
+@@ -1810,6 +1812,9 @@
+             mi.sarNum = meta.sarRatio.width;
+             mi.sarDen = meta.sarRatio.height;
+
++            if (mi.isComplete()) {
++                this._onMediaInfo(mi);
++            }
+             Log.v(this.TAG, 'Parsed AV1DecoderConfigurationRecord');
+
+             if (this._isInitialMetadataDispatched()) {

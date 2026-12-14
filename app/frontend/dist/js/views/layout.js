@@ -2,12 +2,14 @@
 
 import { api, setToken } from '../api.js'
 import { store } from '../store.js'
+import SystemUpgrade from './upgrade.js'
 
 const { ref, computed, watch } = Vue
 const { useRouter, useRoute } = VueRouter
 
 export default {
   name: 'LayoutView',
+  components: { SystemUpgrade },
   setup() {
     const router = useRouter()
     const route = useRoute()
@@ -121,6 +123,7 @@ export default {
             <template #title>{{ m.title }}</template>
           </el-menu-item>
         </el-menu>
+        <system-upgrade :compact="!store.isMobile && collapsed" />
       </el-aside>
 
       <el-container>

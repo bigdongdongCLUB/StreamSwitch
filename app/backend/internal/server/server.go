@@ -91,6 +91,7 @@ func (s *Server) registerRoutes() {
 	studioSvc := service.NewStudioService(s.cfg)
 	studioH := handler.NewStudioHandler(studioSvc)
 	livePageH := handler.NewLivePageHandler(service.NewLivePageService(s.cfg, playSvc, authSvc))
+	upgradeH := handler.NewUpgradeHandler(service.NewUpgradeService(Version, s.cfg.ZLM), userSvc)
 
 	jwtMgr := userSvc.JWTManager()
 	perm := middleware.PermissionChecker(userSvc)
@@ -156,6 +157,11 @@ func (s *Server) registerRoutes() {
 		{
 			authed.GET("/auth/profile", authH.Profile)
 			authed.POST("/auth/password", authH.ChangePassword)
+
+			upgrade := authed.Group("/system/upgrade", upgradeH.RequireSuper)
+			upgrade.GET("/check", upgradeH.Check)
+			upgrade.GET("/status", upgradeH.Status)
+			upgrade.POST("", upgradeH.Start)
 
 			// 流管理
 			authed.GET("/streams", middleware.RequirePermission(perm, "stream:list"), streamH.List)
@@ -270,6 +276,7 @@ func (s *Server) registerRoutes() {
 
 	// ---- 健康检查 ----
 	s.engine.GET("/health", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
 		c.JSON(http.StatusOK, gin.H{
 			"code":    0,
 			"message": "ok",

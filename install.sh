@@ -366,6 +366,9 @@ install_deps() {
 
 # ----------------------------------------------------------------------------- 安装包
 PKG_DIR=
+PANEL_TAG=
+PANEL_ROLLBACK=
+PANEL_NEW_FILES=()
 cleanup_pkg() { if [[ -n ${PKG_TMP:-} && -d $PKG_TMP ]]; then rm -rf "$PKG_TMP"; fi; return 0; }
 trap cleanup_pkg EXIT
 
@@ -387,15 +390,18 @@ fetch_package() {
     while true; do
       info "下载安装包（$ARCH）：${proxy}$url"
       local cprog=(-sS); [[ -t 2 ]] && cprog=(--progress-bar)
+      [[ -z $PANEL_TAG ]] || cprog+=(--max-time 180)
       if curl -fL "${cprog[@]}" --retry 3 --connect-timeout 15 -o "$PKG_TMP/pkg.tar.gz" "${proxy}$url"; then break; fi
       warn "下载失败"
       interactive || die "无法下载安装包，可设置 GH_PROXY=<GitHub 加速前缀> 或 SS_PACKAGE=<本地安装包路径> 后重试"
       proxy=$(ask "可输入 GitHub 加速前缀重试（如 https://ghfast.top/ ，留空退出）" "")
       [[ -n $proxy ]] || die "已取消"
     done
-    if curl -fsL --connect-timeout 10 -o "$PKG_TMP/pkg.sha256" "${proxy}$url.sha256" 2>/dev/null; then
+    if curl -fsL --connect-timeout 10 --max-time 30 -o "$PKG_TMP/pkg.sha256" "${proxy}$url.sha256" 2>/dev/null; then
       (cd "$PKG_TMP" && echo "$(awk '{print $1}' pkg.sha256)  pkg.tar.gz" | sha256sum -c --quiet -) || die "安装包校验失败（sha256 不匹配），请重试"
       ok "安装包 sha256 校验通过"
+    elif [[ -n $PANEL_TAG ]]; then
+      die "无法下载发布包的 sha256 校验文件"
     fi
     tar -xzf "$PKG_TMP/pkg.tar.gz" -C "$PKG_TMP"
   fi
@@ -987,11 +993,22 @@ do_install() {
 
 do_upgrade() {
   load_env
-  local old new ts bk
+  local old new ts bk upgrade_lock
+  exec {upgrade_lock}>"$INSTALL_DIR/.upgrade.lock"
+  flock -n "$upgrade_lock" || die "已有安装器正在升级"
   old=$(cur_version)
   info "检测到已安装 StreamSwitch $old，执行升级"
+  if [[ -n $PANEL_TAG ]]; then
+    panel_status downloading
+    fetch_package
+    new=$(pkg_version)
+    [[ v$new == "$PANEL_TAG" && "$new" != "$old" && "$(printf '%s\n' "$old" "$new" | sort -V | tail -1)" == "$new" ]] \
+      || die "发布包版本与目标不符，或该版本不比当前版本更新"
+    [[ -f $PKG_DIR/ARCH && $(cat "$PKG_DIR/ARCH") == "$ARCH" ]] || die "发布包架构不匹配"
+    panel_status installing
+  fi
   install_deps
-  fetch_package
+  [[ -n $PANEL_TAG ]] || fetch_package
   new=$(pkg_version)
   if [[ $new == "$old" && ${SS_FORCE:-} != 1 ]]; then
     ask_yes "当前已是 $new，是否重新安装（覆盖程序文件，保留数据与配置）" n || { ok "无需升级"; return; }
@@ -1003,12 +1020,25 @@ do_upgrade() {
   cp -a "$INSTALL_DIR/backend/configs/config.yaml" "$INSTALL_DIR/zlm/conf/config.ini" "$NGX_CONF" "$bk/" 2>/dev/null || true
   tar -czf "$bk/frontend.tar.gz" -C "$INSTALL_DIR/frontend" dist 2>/dev/null || true
   if command -v mysqldump >/dev/null; then
-    run_progress "数据库已备份：$bk/database.sql.gz" dump_db "$bk/database.sql.gz" || warn "数据库备份失败（继续升级）"
+    if ! run_progress "数据库已备份：$bk/database.sql.gz" dump_db "$bk/database.sql.gz"; then
+      [[ -z $PANEL_TAG ]] || die "数据库备份失败，已停止升级"
+      warn "数据库备份失败（继续升级）"
+    fi
+  elif [[ -n $PANEL_TAG ]]; then
+    die "缺少 mysqldump，无法备份数据库"
   fi
   ls -1dt "$INSTALL_DIR"/backup/*/ 2>/dev/null | tail -n +4 | xargs -r rm -rf   # 只保留最近 3 份
 
   setup_redis
+  local previous_rtmps=$RTMPS_PORT
   check_rtmps
+  if [[ -n $PANEL_TAG ]]; then
+    [[ $RTMPS_PORT == "$previous_rtmps" ]] || die "检测到原有 RTMPS 端口无法保留，已停止升级"
+    panel_snapshot "$bk"
+    panel_require_idle
+    panel_status restarting
+    PANEL_ROLLBACK=$bk/panel-files.tar.gz
+  fi
   systemctl stop "$SVC_APP" "$SVC_ZLM" 2>/dev/null || true
   copy_program_files
   save_env
@@ -1022,6 +1052,80 @@ do_upgrade() {
   start_services
   ok "已从 $old 升级到 $new（备份：$bk）"
   print_summary
+}
+
+# ----------------------------------------------------------------------------- 面板升级（由独立的 systemd 任务执行）
+panel_status() {
+  local tmp
+  tmp=$(mktemp "$INSTALL_DIR/.upgrade-status.XXXXXX")
+  printf '{"state":"%s","target_version":"%s","updated_at":%s}\n' "$1" "${PANEL_TAG#v}" "$(date +%s)" >"$tmp"
+  mv -f "$tmp" "$INSTALL_DIR/upgrade-status.json"
+}
+
+panel_require_idle() {
+  local ports="sport = :$RTMP_PORT" connections
+  [[ $RTMPS_PORT == 0 ]] || ports+=" or sport = :$RTMPS_PORT"
+  [[ $RTSP_PORT == 0 ]] || ports+=" or sport = :$RTSP_PORT"
+  connections=$(ss -Htn state established "( $ports )")
+  [[ -z $connections ]] || die "检测到正在使用的流媒体连接，未重启服务"
+}
+
+panel_snapshot() {
+  local bk=$1 f
+  local paths=("$INSTALL_DIR/VERSION" "$ENV_FILE" "$INSTALL_DIR/install.sh"
+    "$INSTALL_DIR/backend/bin/livems" "$INSTALL_DIR/backend/configs/config.yaml"
+    "$INSTALL_DIR/frontend/dist" "$INSTALL_DIR/backend/assets/fonts" "$INSTALL_DIR/templates"
+    "$INSTALL_DIR/zlm/bin/MediaServer" "$INSTALL_DIR/zlm/conf/config.ini"
+    "$NGX_MAIN" "$NGX_CONF" "$LOGROTATE" "$BIN_LINK"
+    "/etc/systemd/system/$SVC_APP.service" "/etc/systemd/system/$SVC_ZLM.service")
+  for f in "$NGX_STREAM_MOD" "$NGX_STREAM_ALT"; do
+    if [[ -e $f ]]; then paths+=("$f"); else PANEL_NEW_FILES+=("$f"); fi
+  done
+  local relative=()
+  for f in "${paths[@]}"; do relative+=("${f#/}"); done
+  tar -czf "$bk/panel-files.tar.gz" -C / "${relative[@]}"
+  gzip -t "$bk/panel-files.tar.gz" "$bk/database.sql.gz"
+}
+
+panel_restore() {
+  systemctl stop "$SVC_APP" "$SVC_ZLM" || true
+  rm -rf "$INSTALL_DIR/frontend/dist" "$INSTALL_DIR/frontend/dist.new" || return
+  tar -xzf "$PANEL_ROLLBACK" -C / || return
+  if (("${#PANEL_NEW_FILES[@]}")); then rm -f -- "${PANEL_NEW_FILES[@]}" || return; fi
+  systemctl daemon-reload && nginx -t && systemctl reload nginx &&
+    systemctl start "$SVC_ZLM" "$SVC_APP"
+}
+
+panel_finish() {
+  local rc=$?
+  trap - EXIT
+  if [[ $rc != 0 ]]; then
+    if [[ -n $PANEL_ROLLBACK ]]; then
+      warn "升级失败，正在恢复升级前的程序与配置"
+      panel_restore || warn "自动恢复失败，请从 ${PANEL_ROLLBACK%/*} 手动恢复"
+    fi
+    panel_status failed
+  fi
+  cleanup_pkg
+  exit "$rc"
+}
+
+do_panel_upgrade() {
+  require_root
+  [[ ${1:-} =~ ^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || die "无效的发布版本"
+  umask 077
+  PANEL_TAG=$1
+  trap panel_finish EXIT
+  export SS_YES=1 SS_FORCE=0 SS_PACKAGE= SS_VERSION="$PANEL_TAG" GH_PROXY= NEEDRESTART_MODE=l
+  detect_os
+  detect_arch
+  load_env
+  panel_require_idle
+  do_upgrade
+  curl -fsS --max-time 5 "http://127.0.0.1:$HTTP_PORT/health" |
+    grep -F "\"version\":\"${PANEL_TAG#v}\"" >/dev/null || die "升级后运行版本校验失败"
+  [[ $RTMPS_PORT == 0 ]] || rtmps_handshake || die "升级后 RTMPS 握手失败"
+  panel_status success
 }
 
 # ----------------------------------------------------------------------------- 2. 端口设置
@@ -1196,6 +1300,7 @@ menu() {
 main() {
   case "${1:-}" in
     install|upgrade) do_install ;;
+    panel-upgrade)   do_panel_upgrade "${2:-}" ;;
     port|ports)      do_port ;;
     uninstall|remove) do_uninstall ;;
     reset-password|passwd) do_reset_password ;;

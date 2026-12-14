@@ -1,7 +1,9 @@
 // 观众直播播放页（免登录，/p/:code）
 // 流程：打开 → 公开信息 →（有密码则校验）→ 下发播放地址 → 播放器
 
-const { ref, onMounted, onUnmounted, nextTick } = Vue
+import { useLivePlayer } from '../live-player.js'
+
+const { ref, onMounted, nextTick } = Vue
 const { useRoute } = VueRouter
 
 export default {
@@ -17,61 +19,7 @@ export default {
     const authLoading = ref(false)
     const authError = ref('')
     const videoRef = ref(null)
-    const playErr = ref('')
-    const streamName = ref('')
-    let flvPlayer = null
-    let hlsInst = null
-
-    // 播放地址转同源（观众从任意入口访问都可用）
-    const toSameOrigin = (u) => {
-      try {
-        const x = new URL(u)
-        return location.origin + x.pathname + x.search
-      } catch (e) { return u }
-    }
-
-    const destroyPlayer = () => {
-      try { flvPlayer && flvPlayer.unload && flvPlayer.destroy() } catch (e) { /* ignore */ }
-      try { hlsInst && hlsInst.destroy() } catch (e) { /* ignore */ }
-      flvPlayer = null
-      hlsInst = null
-    }
-
-    const startPlay = (urls) => {
-      const video = videoRef.value
-      if (!video) return
-      video.muted = false
-      // 优先 HTTP-FLV（低延迟），兜底 HLS
-      if (urls['http-flv'] && window.flvjs && flvjs.isSupported()) {
-        flvPlayer = flvjs.createPlayer({ type: 'flv', isLive: true, url: toSameOrigin(urls['http-flv']) })
-        flvPlayer.on(flvjs.Events.ERROR, (t, d) => {
-          playErr.value = '播放中断: ' + (d || t)
-        })
-        flvPlayer.attachMediaElement(video)
-        flvPlayer.load()
-        flvPlayer.play().catch(() => {})
-        return
-      }
-      if (urls.hls) {
-        const src = toSameOrigin(urls.hls)
-        if (window.Hls && Hls.isSupported()) {
-          hlsInst = new Hls({ enableWorker: true })
-          hlsInst.loadSource(src)
-          hlsInst.attachMedia(video)
-          hlsInst.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}))
-          hlsInst.on(Hls.Events.ERROR, (ev, data) => {
-            if (data && data.fatal) playErr.value = 'HLS 播放失败: ' + (data.details || '')
-          })
-        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-          video.src = src
-          video.play().catch(() => {})
-        } else {
-          playErr.value = '当前浏览器不支持播放，请使用 Chrome/Edge/Safari 最新版'
-        }
-        return
-      }
-      playErr.value = '没有可用的播放格式'
-    }
+    const { playError: playErr, start } = useLivePlayer(videoRef)
 
     // 拉取播放数据
     const loadPlay = async () => {
@@ -91,14 +39,13 @@ export default {
           pageState.value = 'error'
           return
         }
-        streamName.value = d.data.stream_name || d.data.name
         if (!d.data.online) {
           pageState.value = 'offline'
           return
         }
         pageState.value = 'play'
         await nextTick()
-        startPlay(d.data.urls || {})
+        if (videoRef.value) start(d.data)
       } catch (e) {
         errorMsg.value = '网络错误，请稍后重试'
         pageState.value = 'error'
@@ -151,11 +98,10 @@ export default {
         pageState.value = 'error'
       }
     })
-    onUnmounted(destroyPlayer)
 
     return {
       pageState, pageInfo, errorMsg, password, authLoading, authError,
-      videoRef, playErr, streamName, submitPassword,
+      videoRef, playErr, loadPlay, submitPassword,
     }
   },
   template: `

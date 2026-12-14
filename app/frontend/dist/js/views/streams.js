@@ -1,5 +1,6 @@
 // 流管理：列表 / 新增 / 编辑 / 启停 / 删除 / 详情 / 播放地址 / 同步
 
+import { useLivePlayer } from '../live-player.js'
 import { api } from '../api.js'
 import { fmtTime, fmtBytes, fmtDuration, copyText } from '../utils.js'
 import { store } from '../store.js'
@@ -219,113 +220,41 @@ export default {
     const playVisible = ref(false)
     const playLoading = ref(false)
     const playStream = ref(null)
-    const playFormat = ref('')
-    const playFormats = ref([])
-    const playError = ref('')
     const videoRef = ref(null)
-    let flvPlayer = null
-    let hlsInst = null
-
-    const destroyPlayer = () => {
-      try { flvPlayer && flvPlayer.pause && flvPlayer.unload && flvPlayer.destroy() } catch (e) { /* ignore */ }
-      try { hlsInst && hlsInst.destroy() } catch (e) { /* ignore */ }
-      flvPlayer = null
-      hlsInst = null
-    }
-
-    // 预览地址统一使用当前页面源（同源播放，内网/外网访问均可用，与播放域名配置解耦）
-    const toSameOrigin = (u) => {
-      try {
-        const x = new URL(u)
-        return location.origin + x.pathname + x.search
-      } catch (e) { return u }
-    }
-
-    const playWith = (f) => {
-      destroyPlayer()
-      playError.value = ''
-      playFormat.value = f.key
-      const video = videoRef.value
-      if (!video) {
-        playError.value = '播放器初始化失败，请关闭弹窗重试'
-        return
-      }
-      video.muted = true
-      if (f.key === 'http-flv') {
-        if (!window.flvjs || !flvjs.isSupported()) {
-          playError.value = '当前浏览器不支持 FLV 播放，请切换到 HLS'
-          return
-        }
-        flvPlayer = flvjs.createPlayer({ type: 'flv', isLive: true, url: f.url })
-        flvPlayer.on(flvjs.Events.ERROR, (type, detail, err) => {
-          playError.value = 'FLV 播放失败: ' + (detail || type || '网络错误') + '（' + f.url + '）'
-        })
-        flvPlayer.attachMediaElement(video)
-        flvPlayer.load()
-        flvPlayer.play().catch(() => { playError.value = '播放被浏览器拦截，请点击视频播放按钮' })
-      } else {
-        if (window.Hls && Hls.isSupported()) {
-          hlsInst = new Hls({ enableWorker: true })
-          hlsInst.loadSource(f.url)
-          hlsInst.attachMedia(video)
-          hlsInst.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}))
-          hlsInst.on(Hls.Events.ERROR, (ev, data) => {
-            if (data && data.fatal) playError.value = 'HLS 播放失败: ' + (data.details || '')
-          })
-        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-          // Safari 原生 HLS
-          video.src = f.url
-          video.play().catch(() => {})
-        } else {
-          playError.value = '当前浏览器不支持 HLS 播放'
-        }
-      }
-    }
+    const { playFormat, playFormats, playError, playInfo, playWith, start, stop } = useLivePlayer(videoRef, true)
+    let previewRequest = 0
 
     const openPreview = async (row) => {
       if (row.online !== 1) {
         ElementPlus.ElMessage.warning('流当前离线，请先推流后再预览')
         return
       }
+      const request = ++previewRequest
+      stop()
       playStream.value = row
       playFormats.value = []
-      playFormat.value = ''
-      playError.value = ''
       playVisible.value = true
       playLoading.value = true
       try {
         // 生成带令牌的播放地址（预览用，1 小时有效）
         const d = await api.genStreamURL({ stream_id: row.id, need_token: true, expire_sec: 3600 })
-        const fmts = []
-        // 编码提示：H265 浏览器普遍不支持
-        if (row.video_codec && /265|hevc/i.test(row.video_codec)) {
-          playError.value = '提示：视频编码为 ' + row.video_codec + '，浏览器可能无法解码，建议改用 H264'
-        }
-        if (!d.encrypted && d.urls['http-flv']) {
-          fmts.push({ key: 'http-flv', label: 'HTTP-FLV（低延迟）', url: toSameOrigin(d.urls['http-flv']) })
-        }
-        if (d.urls.hls) {
-          fmts.push({ key: 'hls', label: d.encrypted ? 'HLS（加密）' : 'HLS', url: toSameOrigin(d.urls.hls) })
-        }
-        playFormats.value = fmts
         await Vue.nextTick()
-        if (fmts.length > 0) {
-          playWith(fmts[0])
-        } else {
-          playError.value = '没有可用的播放格式（可能相关格式已在「播放设置」中关闭）'
-        }
+        if (request === previewRequest && playVisible.value) start(d, row.video_codec)
       } catch (e) {
-        playError.value = e.message
+        if (request === previewRequest) playError.value = e.message
       } finally {
-        playLoading.value = false
+        if (request === previewRequest) playLoading.value = false
       }
     }
 
     const closePreview = () => {
-      destroyPlayer()
+      ++previewRequest
+      stop()
+      playFormats.value = []
       playVisible.value = false
       playStream.value = null
     }
+    Vue.onBeforeUnmount(() => { ++previewRequest })
 
     return {
       store, loading, list, total, query, load, search, fmtTime, fmtBytes, fmtDuration,
@@ -333,7 +262,7 @@ export default {
       toggle, remove, sync,
       infoVisible, infoLoading, info, showInfo, splitPublishURL, infoObsParts, urlObsParts,
       urlVisible, urlLoading, urlStream, urlResult, urlForm, domainOptions, showUrls, genUrls, copy, formatNames,
-      playVisible, playLoading, playStream, playFormat, playFormats, playError, videoRef,
+      playVisible, playLoading, playStream, playFormat, playFormats, playError, playInfo, videoRef,
       openPreview, playWith, closePreview,
     }
   },
@@ -486,9 +415,10 @@ export default {
                  width="720px" :close-on-click-modal="false" @close="closePreview">
         <div v-loading="playLoading" style="min-height:200px">
           <video ref="videoRef" controls autoplay muted playsinline
-                 style="width:100%;max-height:420px;background:#000;border-radius:6px"></video>
+                 style="width:100%;aspect-ratio:16/9;max-height:420px;background:#000;border-radius:6px"></video>
+          <div v-if="playInfo" class="mono text-gray" style="font-size:12px;margin-top:6px">{{ playInfo }}</div>
           <el-alert v-if="playError" :title="playError" type="warning" :closable="false" style="margin-top:10px" />
-          <div style="display:flex;align-items:center;gap:10px;margin-top:12px">
+          <div style="display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap">
             <span class="text-gray" style="font-size:13px">播放格式：</span>
             <el-radio-group :model-value="playFormat" size="small"
                             @change="k => { const f = playFormats.find(x => x.key === k); if (f) playWith(f) }">
