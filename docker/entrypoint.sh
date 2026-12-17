@@ -3,6 +3,7 @@
 # 再依次启动 ZLMediaKit、后端 livems 与 Nginx。任一进程退出则容器退出，由 Docker 的 restart 策略拉起。
 # 每次启动都会重新生成配置：改端口只需修改 .env 后执行 docker compose up -d。
 set -Eeo pipefail
+export SS_DOCKER=1
 export INSTALL_DIR=/opt/streamswitch
 SS_SOURCE_ONLY=1 . "$INSTALL_DIR/install.sh"
 trap 'echo "${C_R} ✘ 容器启动失败（第 $LINENO 行）${C_0}" >&2' ERR

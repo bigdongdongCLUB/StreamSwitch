@@ -487,12 +487,17 @@ ini_set() { # 文件 节 键 值
     END { if (!done) { if (!insec) print s; print k "=" v } }' "$1" >"$1.tmp" && mv "$1.tmp" "$1"
 }
 
+# procfs 虚拟文件即使有地址记录也可能报告 0 字节。
+has_ipv6() {
+  grep -qsE '^[[:xdigit:]]{32}[[:space:]]' /proc/net/if_inet6
+}
+
 write_zlm_conf() {
   local f=$INSTALL_DIR/zlm/conf/config.ini hook="http://127.0.0.1:$APP_PORT/index/hook"
   cp "$PKG_DIR/templates/zlm.ini" "$f"
   ini_set "$f" api secret "$ZLM_SECRET"
   ini_set "$f" general mediaServerId streamswitch
-  [[ -s /proc/net/if_inet6 ]] || ini_set "$f" general listen_ip 0.0.0.0   # 无 IPv6 的主机（含禁用 IPv6 的容器）只监听 IPv4
+  has_ipv6 || ini_set "$f" general listen_ip 0.0.0.0   # 无 IPv6 的主机（含禁用 IPv6 的容器）只监听 IPv4
   ini_set "$f" http port "$ZLM_HTTP_PORT"
   ini_set "$f" http rootPath "$INSTALL_DIR/zlm/www"
   ini_set "$f" protocol hls_save_path "$INSTALL_DIR/zlm/www"
@@ -709,7 +714,7 @@ write_nginx_conf() {
     k=$(awk '$1=="ssl_certificate_key"{sub(";","",$2); print $2; exit}' "$NGX_CONF")
     [[ -f $c && -f $k ]] && cert=$c && key=$k
   fi
-  [[ -s /proc/net/if_inet6 ]] && v6=1
+  has_ipv6 && v6=1
   local proxy_common="proxy_set_header Host \$host;
         proxy_set_header X-Forwarded-Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;

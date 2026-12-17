@@ -11,6 +11,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -27,6 +28,8 @@ var Version = "dev"
 
 func main() {
 	var (
+		updater    = flag.Bool("docker-updater", false, "运行独立 Docker 升级服务")
+		idle       = flag.Bool("check-upgrade-idle", false, "检查 Docker 升级前的流和任务状态")
 		configPath = flag.String("c", "configs/config.yaml", "配置文件路径")
 		migrate    = flag.Bool("migrate", false, "仅执行数据库建表/升级后退出")
 		listUsers  = flag.Bool("list-users", false, "列出全部后台用户后退出")
@@ -42,6 +45,13 @@ func main() {
 		fmt.Printf("StreamSwitch 流媒体管理系统 v%s\n", Version)
 		return
 	}
+	if *updater {
+		if err := service.RunDockerUpdater(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	server.Version = Version
 
 	cfg, err := config.Load(*configPath)
@@ -51,7 +61,7 @@ func main() {
 	}
 	config.Set(cfg)
 
-	cliMode := *migrate || *listUsers || *resetPwd || *initAdmin
+	cliMode := *idle || *migrate || *listUsers || *resetPwd || *initAdmin
 	logOpts := logger.Options{
 		Level:      logger.ParseLevel(cfg.Log.Level),
 		Format:     cfg.Log.Format,
@@ -71,6 +81,12 @@ func main() {
 
 	if err := database.InitMySQL(cfg.MySQL); err != nil {
 		fail("初始化 MySQL 失败: %v", err)
+	}
+	if *idle {
+		if err := service.NewUpgradeService(Version, cfg.ZLM).CheckDockerIdle(context.Background()); err != nil {
+			fail("%v", err)
+		}
+		return
 	}
 	if err := database.Migrate(); err != nil {
 		fail("数据库建表/升级失败: %v", err)

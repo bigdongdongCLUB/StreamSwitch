@@ -30,19 +30,22 @@ const (
 
 var (
 	ErrUpgradeBusy        = errors.New("已有在线升级任务正在运行")
-	ErrUpgradeActive      = errors.New("当前有正在运行的流，请停止推流、拉流及制播任务后再升级")
+	ErrUpgradeActive      = errors.New("当前有正在运行的流，请停止推流、拉流、转推及制播任务后再升级")
 	ErrUpgradeUnsupported = errors.New("当前安装方式不支持面板升级，请使用终端安装器")
 	ErrUpgradeVersion     = errors.New("待升级版本已变化，请重新检查更新")
 	stableVersion         = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
 )
 
 type UpgradeStatus struct {
+	Message string `json:"message,omitempty"`
 	State   string `json:"state"`
 	Target  string `json:"target_version,omitempty"`
 	Updated int64  `json:"updated_at,omitempty"`
 }
 
 type UpgradeInfo struct {
+	Docker    bool   `json:"docker,omitempty"`
+	Reason    string `json:"reason,omitempty"`
 	Current   string `json:"current_version"`
 	Latest    string `json:"latest_version,omitempty"`
 	Release   string `json:"release_url,omitempty"`
@@ -52,6 +55,7 @@ type UpgradeInfo struct {
 
 type UpgradeService struct {
 	version string
+	docker  bool
 	root    string
 	zlm     *zlm.Client
 	http    *http.Client
@@ -84,7 +88,7 @@ func NewUpgradeService(version string, cfg config.ZLMConfig) *UpgradeService {
 	if _, err := os.Stat("/run/systemd/system"); err != nil {
 		root = ""
 	}
-	return &UpgradeService{version: version, root: root, zlm: zlm.New(cfg),
+	return &UpgradeService{version: version, docker: os.Getenv("SS_DOCKER") == "1", root: root, zlm: zlm.New(cfg),
 		http: &http.Client{Timeout: 8 * time.Second}}
 }
 
@@ -104,13 +108,32 @@ func newerRelease(latest, current string) bool {
 }
 
 func (s *UpgradeService) Check(ctx context.Context) (UpgradeInfo, error) {
+	info, err := s.release(ctx)
+	if s.docker {
+		info.Docker = true
+		status, ipcErr := callUpdater(ctx, "")
+		info.Supported = ipcErr == nil && status.State != "unsupported"
+		if ipcErr != nil {
+			info.Reason = "未连接到独立 Updater。请使用新版 Compose 配置，在 .env 设置 COMPOSE_PROFILES=updater 后执行 docker compose up -d。"
+		} else if !info.Supported {
+			info.Reason = status.Message
+		}
+		if err != nil {
+			info.Reason = "暂时无法获取 GitHub 正式版本。" + info.Reason
+			return info, nil
+		}
+	}
+	return info, err
+}
+
+func (s *UpgradeService) release(ctx context.Context) (UpgradeInfo, error) {
 	s.releaseMu.Lock()
 	defer s.releaseMu.Unlock()
 	if time.Now().Before(s.cacheUntil) {
 		return s.info, nil
 	}
 	info := UpgradeInfo{Current: s.version, Supported: s.root != ""}
-	if !info.Supported {
+	if !info.Supported && !s.docker {
 		return info, nil
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, releaseAPI, nil)
@@ -147,7 +170,7 @@ func (s *UpgradeService) Check(ctx context.Context) (UpgradeInfo, error) {
 		hasPackage = hasPackage || a.Name == asset
 		hasChecksum = hasChecksum || a.Name == asset+".sha256"
 	}
-	if !hasPackage || !hasChecksum {
+	if !s.docker && (!hasPackage || !hasChecksum) {
 		return info, errors.New("正式发布缺少当前架构的安装包或校验文件")
 	}
 	info.Latest = version
@@ -174,6 +197,12 @@ func upgradeUnitRunning(ctx context.Context) bool {
 
 func (s *UpgradeService) Status(ctx context.Context) UpgradeStatus {
 	status := UpgradeStatus{State: "idle"}
+	if s.docker {
+		if result, err := callUpdater(ctx, ""); err == nil {
+			return result
+		}
+		return UpgradeStatus{State: "offline"}
+	}
 	if s.root == "" {
 		return status
 	}
@@ -213,7 +242,7 @@ func (s *UpgradeService) writeStatus(status UpgradeStatus) error {
 }
 
 func (s *UpgradeService) Start(ctx context.Context, target string) (UpgradeStatus, error) {
-	if s.root == "" {
+	if !s.docker && s.root == "" {
 		return UpgradeStatus{}, ErrUpgradeUnsupported
 	}
 	if !newerRelease(target, s.version) {
@@ -221,7 +250,7 @@ func (s *UpgradeService) Start(ctx context.Context, target string) (UpgradeStatu
 	}
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
-	if upgradeUnitRunning(ctx) {
+	if !s.docker && upgradeUnitRunning(ctx) {
 		return UpgradeStatus{}, ErrUpgradeBusy
 	}
 	info, err := s.Check(ctx)
@@ -230,6 +259,15 @@ func (s *UpgradeService) Start(ctx context.Context, target string) (UpgradeStatu
 	}
 	if !info.Available || info.Latest != target {
 		return UpgradeStatus{}, ErrUpgradeVersion
+	}
+	if s.docker {
+		if !info.Supported {
+			return UpgradeStatus{}, ErrUpgradeUnsupported
+		}
+		if err := s.CheckDockerIdle(ctx); err != nil {
+			return UpgradeStatus{}, err
+		}
+		return callUpdater(ctx, target)
 	}
 	media, err := s.zlm.GetMediaList(ctx, "", "", "", "")
 	if err != nil {

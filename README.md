@@ -100,8 +100,27 @@ docker compose up -d
 
 - 端口与一键安装相同（51880 / 51443 / 1935 / 1936 / 554），容器内外保持一致。不要在已用一键安装部署的主机上再用默认端口启动容器。
 - 数据保存在三个数据卷：`app-data`（证书、素材、HLS 密钥、站点 Nginx 配置）、`mysql-data`、`redis-data`。后台上传并应用的证书在升级、重建容器后保留。
-- 面板中的「在线升级」不适用于 Docker 部署，请用上面的 `docker compose pull` 升级。
 - 改端口后，若在后台「推流域名设置」中填写过对外端口，请同步修改。
+
+### Docker 面板在线升级（可选）
+
+默认可在面板检查 GitHub 正式版本，手动升级仍可使用上表命令。需要超级管理员在面板发起升级时，可开启独立 Updater。适用于支持 Docker Engine API v1.44 的 Linux 容器、官方 Compose 的默认网络和命名卷，`SS_IMAGE` 选用 Docker Hub 或 GHCR 的官方 `:latest`。固定版本、自定义挂载或网络请使用命令行管理。
+
+1. 旧部署首次启用时，先备份原配置并更新 `docker-compose.yml`，保留原项目名、`.env` 中的密码和端口、已有数据卷。旧镜像没有 Updater 入口，需要手动更新一次。
+2. 在 `.env` 添加 `COMPOSE_PROFILES=updater`，确认镜像来源可信。Updater 通过 `/var/run/docker.sock` 管理容器，拥有宿主机管理权限。应用容器只读挂载 `updater-ipc`，使用带认证的 Unix 套接字，Updater 不发布端口。
+3. 在维护窗口停流并关闭拉流、转推和制播任务，执行以下命令。
+
+```bash
+docker compose pull app updater
+docker compose up -d
+docker compose logs --tail 20 updater
+```
+
+此后从面板左下角打开「在线升级」，检查并确认目标版本。检测到直播流或启用中的任务（含等待重连）时会阻止升级。Updater 独立核对 GitHub 最新正式版本，拉取版本标签和 `latest`，核对两者镜像 ID 后备份并再次检查流状态。只替换 `app`，面板会短暂断开，恢复后轮询结果并自动刷新。MySQL、Redis、Updater 和业务数据卷保持原样。更新 Updater 自身可在没有升级任务时执行 `docker compose pull updater && docker compose up -d --no-deps updater`。
+
+- 新应用需连续三次通过健康和版本检查。失败或替换期间 Updater 重启时尝试恢复原应用容器。数据库和卷内文件不会自动回写，避免覆盖新数据。涉及不兼容的数据库变更时需人工确认恢复方案。回退后，重新执行 Compose 升级前应先确认 `latest` 已修复，或手动固定到已验证的版本。
+- `updater-state` 卷的 `/data/backup` 保留最近一次升级前的 `database.sql.gz` 和 `config.tar.gz`，包含证书、站点配置、内部密钥和 HLS 密钥。素材仍保留在 `app-data` 卷，需另行备份。可用 `docker compose cp updater:/data/backup ./upgrade-backup` 导出，请妥善保管敏感数据。
+- 面板无法访问时，在服务器运行 `docker compose logs --tail 100 updater app` 排查。关闭功能时先确认没有进行中的任务，执行 `docker compose stop updater`，再移除 `.env` 中的 `COMPOSE_PROFILES=updater`。请勿为升级执行 `docker compose down -v`。
 
 ## 部署说明
 

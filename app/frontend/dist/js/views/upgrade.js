@@ -3,11 +3,15 @@ import { api } from '../api.js'
 import { store } from '../store.js'
 
 const { ref, computed, onMounted, onUnmounted } = Vue
-const runningStates = ['queued', 'downloading', 'installing', 'restarting']
+const runningStates = ['queued', 'downloading', 'installing', 'restarting', 'pulling', 'backup', 'verifying', 'rolling_back']
 const stages = {
   queued: '正在启动升级任务…',
   downloading: '正在下载并校验安装包…',
   installing: '正在准备依赖并备份系统…',
+  pulling: '正在拉取并核对 Docker 镜像…',
+  backup: '正在备份数据库和配置，并复查直播状态…',
+  verifying: '正在检查新容器的健康状态和运行版本…',
+  rolling_back: '正在恢复原应用容器…',
   restarting: '正在替换程序并重启服务…',
 }
 
@@ -23,10 +27,11 @@ export default {
     const submitting = ref(false)
     const disconnected = ref(false)
     const checkError = ref('')
-    const pendingTarget = ref('')
+    const pendingTarget = ref(sessionStorage.getItem('livems_upgrade_pending') || '')
     let closed = false
     let statusTimer, releaseTimer
     let polling = false
+    let offlineSince = 0
 
     const formatVersion = value => value ? (/^[0-9]/.test(value) ? 'v' + value : value) : '—'
     const running = computed(() => runningStates.includes(status.value.state))
@@ -62,10 +67,25 @@ export default {
       try {
         const next = await api.upgradeStatus()
         if (closed) return
-        disconnected.value = false
+        disconnected.value = next.state === 'offline' && !!pendingTarget.value
+        if (disconnected.value) {
+          if (!offlineSince) offlineSince = Date.now()
+          if (Date.now() - offlineSince >= 30000) {
+            next.state = 'failed'
+            next.target_version = pendingTarget.value
+            next.message = '无法连接 Updater，请检查 docker compose logs updater 后重新检查更新。'
+            release.value = null
+          }
+        } else offlineSince = 0
+        if (pendingTarget.value && (next.state === 'idle' || next.state === 'unsupported' ||
+            (next.target_version && next.target_version !== pendingTarget.value))) {
+          sessionStorage.removeItem('livems_upgrade_pending')
+          pendingTarget.value = ''
+        }
         if (runningStates.includes(next.state)) {
           if (!pendingTarget.value) visible.value = true
           pendingTarget.value = next.target_version
+          sessionStorage.setItem('livems_upgrade_pending', pendingTarget.value)
         }
         status.value = next
 
@@ -74,13 +94,19 @@ export default {
             // 真实运行版本就绪后刷新静态资源。刷新后显示一次完成提示。
             const expected = pendingTarget.value
             if ((await refreshVersion()).replace(/^v/, '') === expected) {
+              sessionStorage.removeItem('livems_upgrade_pending')
               sessionStorage.setItem('livems_upgrade_completed', expected)
               location.reload()
               return
             }
-          } else if (next.state === 'failed') {
+            next.state = 'failed'
+            next.message = '运行版本与升级结果不符，请重新检查更新。'
+          }
+          if (next.state === 'failed') {
+            sessionStorage.removeItem('livems_upgrade_pending')
             pendingTarget.value = ''
             visible.value = true
+            checkRelease()
           }
         }
       } catch (e) {
@@ -98,10 +124,11 @@ export default {
     }
 
     async function start() {
-      if (!release.value?.available || busy.value || checkError.value) return
+      if (!release.value?.supported || !release.value?.available || busy.value || checkError.value) return
       const target = release.value.latest_version
       try {
         await ElementPlus.ElMessageBox.confirm(
+          (release.value.docker ? '请先停止推流、拉流、转推及制播任务。Updater 将备份数据库和配置并替换应用容器。' : '') +
           '升级期间会重启服务，并短暂中断面板访问。确定升级到 ' + formatVersion(target) + ' 吗？',
           '确认在线升级', { type: 'warning', confirmButtonText: '升级', cancelButtonText: '取消' },
         )
@@ -111,6 +138,7 @@ export default {
       try {
         const next = await api.startUpgrade(target)
         pendingTarget.value = target
+        sessionStorage.setItem('livems_upgrade_pending', target)
         status.value = next
       } catch (e) {
         ElementPlus.ElMessage.error(e.message)
@@ -128,6 +156,7 @@ export default {
       }
       refreshVersion().catch(() => {})
       if (!store.isSuper) return
+      if (pendingTarget.value) visible.value = true
       checkRelease()
       pollStatus()
       releaseTimer = setInterval(checkRelease, 120000)
@@ -167,17 +196,20 @@ export default {
         </dd>
       </dl>
       <el-alert v-if="busy" :title="progress" type="info" :closable="false" show-icon />
-      <el-alert v-else-if="status.state === 'failed'" title="上次升级未完成" type="error" :closable="false" show-icon
-                description="可在服务器查看升级日志（journalctl -u streamswitch-panel-upgrade）。" />
-      <el-alert v-else-if="checkError" :title="checkError" type="warning" :closable="false" show-icon />
-      <el-alert v-else-if="release && !release.supported" title="此安装方式不支持在面板中升级"
-                description="一键安装：在服务器执行 sudo streamswitch 升级；Docker 部署：在 docker-compose.yml 所在目录执行 docker compose pull && docker compose up -d"
+      <el-alert v-if="!busy && status.state === 'failed'" title="上次升级未完成" type="error" :closable="false" show-icon
+                :description="status.message || '可在服务器查看升级日志（journalctl -u streamswitch-panel-upgrade）。'" />
+      <el-alert v-if="!busy && checkError" :title="checkError" type="warning" :closable="false" show-icon />
+      <el-alert v-else-if="!busy && release?.reason" :title="release.reason" type="warning" :closable="false" show-icon />
+      <el-alert v-else-if="!busy && release && !release.supported" title="此安装方式不支持在面板中升级"
+                description="在服务器执行 sudo streamswitch 升级。"
                 type="info" :closable="false" show-icon />
-      <el-alert v-else-if="release && !release.available" title="当前已是最新正式版本"
+      <el-alert v-else-if="!busy && release && !release.available && status.state !== 'failed'" title="当前已是最新正式版本"
                 type="success" :closable="false" show-icon />
+      <el-alert v-else-if="!busy && release?.docker && status.state !== 'failed'" title="Docker 在线升级已就绪" type="info" :closable="false"
+                description="仅替换应用容器，保留数据卷、MySQL 和 Redis。请先停流并关闭已启用的任务。" />
       <template #footer>
         <el-button :loading="checking" :disabled="busy" @click="checkRelease(true)">检查更新</el-button>
-        <el-button v-if="release?.available" type="primary" :disabled="busy || checking || !!checkError"
+        <el-button v-if="release?.supported && release.available" type="primary" :disabled="busy || checking || !!checkError"
                    @click="start">升级到 {{ formatVersion(release.latest_version) }}</el-button>
       </template>
     </el-dialog>

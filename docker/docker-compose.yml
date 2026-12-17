@@ -9,6 +9,8 @@ services:
   app:
     image: ${SS_IMAGE:-bigdongdong1028/streamswitch:latest}
     restart: unless-stopped
+    labels:
+      io.streamswitch.updatable: "true"
     depends_on:
       mysql:
         condition: service_healthy
@@ -36,6 +38,26 @@ services:
       - "${RTSP_PORT:-554}:${RTSP_PORT:-554}"
     volumes:
       - app-data:/data   # 证书、素材、HLS 密钥、站点 Nginx 配置、内部密钥
+      - updater-ipc:/run/ss-update:ro
+
+  # 在 .env 中设置 COMPOSE_PROFILES=updater 启用。仅此容器有 Docker 管理权限。
+  updater:
+    profiles: ["updater"]
+    image: ${SS_IMAGE:-bigdongdong1028/streamswitch:latest}
+    entrypoint: ["/usr/bin/tini", "--", "/opt/streamswitch/backend/bin/livems", "-docker-updater"]
+    restart: unless-stopped
+    healthcheck:
+      disable: true
+    environment:
+      SS_PROJECT: ${COMPOSE_PROJECT_NAME}
+      SS_IMAGE: ${SS_IMAGE:-bigdongdong1028/streamswitch:latest}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - updater-ipc:/run/ss-update
+      - updater-state:/data
 
   mysql:
     image: mysql:8.4
@@ -72,3 +94,5 @@ volumes:
   app-data:
   mysql-data:
   redis-data:
+  updater-ipc:
+  updater-state:

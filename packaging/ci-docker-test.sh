@@ -35,6 +35,16 @@ end() { echo "::endgroup::"; }
 step "1. 启动"
 dc up -d
 wait_up
+dc exec -T app sh -ec '
+  test ! -S /var/run/docker.sock
+  if grep -qs . /proc/net/if_inet6; then
+    grep -qx "listen_ip=::" /opt/streamswitch/zlm/conf/config.ini
+    curl -gfsS --noproxy "*" "http://[::1]:$HTTP_PORT/health" | grep -q version
+  else
+    grep -qx "listen_ip=0.0.0.0" /opt/streamswitch/zlm/conf/config.ini
+    ! grep -Fq "listen [::]" /data/nginx/streamswitch.conf
+  fi
+'
 dc logs app | tee /tmp/ss-docker-app.log | tail -n 20
 grep -q "RTMPS 端口 $M TLS 握手正常" /tmp/ss-docker-app.log
 end
@@ -75,6 +85,6 @@ step "6. 重置密码 + 面板升级提示"
 dc exec -T -e SS_RESET_USER=boss -e SS_RESET_PASSWORD=NewPassw0rd app streamswitch reset-password
 curl -fsS -X POST $H:$P/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"boss","password":"NewPassw0rd"}' | grep -q '"token"'
 TOKEN=$(curl -fsS -X POST $H:$P/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"boss","password":"NewPassw0rd"}' | j 'd["data"]["token"]')
-curl -fsS -H "Authorization: Bearer $TOKEN" $H:$P/api/v1/system/upgrade/check | j 'd["data"]["supported"]' | grep -qx False
+curl -fsS -H "Authorization: Bearer $TOKEN" $H:$P/api/v1/system/upgrade/check | j 'd["data"]["docker"] and not d["data"]["supported"] and "Updater" in d["data"]["reason"]' | grep -qx True
 end
 echo "Docker 部署测试全部通过"
