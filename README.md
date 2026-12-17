@@ -76,6 +76,33 @@ sudo SS_YES=1 SS_HTTP_PORT=8880 bash install.sh install
 
 **离线安装**：在 [Releases](https://github.com/bigdongdongCLUB/StreamSwitch/releases) 下载对应架构的 `streamswitch-linux-<amd64|arm64>.tar.gz`，解压后执行 `sudo bash streamswitch/install.sh`。
 
+## Docker 部署
+
+镜像同时提供 x86_64 与 ARM64：Docker Hub `bigdongdong1028/streamswitch`，或 GitHub 镜像仓库 `ghcr.io/bigdongdongclub/streamswitch`。一个 StreamSwitch 容器（后端 + ZLMediaKit + Nginx + FFmpeg）加官方 MySQL 8.4、Redis 7 容器，用 Docker Compose 启动。
+
+```bash
+mkdir streamswitch && cd streamswitch
+curl -fsSLO https://raw.githubusercontent.com/bigdongdongCLUB/StreamSwitch/main/docker/docker-compose.yml
+curl -fsSL -o .env https://raw.githubusercontent.com/bigdongdongCLUB/StreamSwitch/main/docker/.env.example
+sed -i "s/^DB_PASS=.*/DB_PASS=$(openssl rand -hex 16)/" .env
+docker compose up -d
+```
+
+启动后打开 `http://<服务器IP>:51880/`，第一个注册的账号即为超级管理员。
+
+| 操作 | 命令（在 docker-compose.yml 所在目录执行） |
+|---|---|
+| 升级 | `docker compose pull && docker compose up -d` |
+| 改端口 | 修改 `.env` 后 `docker compose up -d`（RTMPS / RTSP 填 0 关闭时，同时删掉 docker-compose.yml 里对应的端口映射行） |
+| 重置管理员密码 | `docker compose exec app streamswitch reset-password` |
+| 日志 | `docker compose logs -f app` |
+| 停止 / 删除 | `docker compose down`（加 `-v` 同时删除数据库与全部数据，不可恢复） |
+
+- 端口与一键安装相同（51880 / 51443 / 1935 / 1936 / 554），容器内外保持一致。不要在已用一键安装部署的主机上再用默认端口启动容器。
+- 数据保存在三个数据卷：`app-data`（证书、素材、HLS 密钥、站点 Nginx 配置）、`mysql-data`、`redis-data`。后台上传并应用的证书在升级、重建容器后保留。
+- 面板中的「在线升级」不适用于 Docker 部署，请用上面的 `docker compose pull` 升级。
+- 改端口后，若在后台「推流域名设置」中填写过对外端口，请同步修改。
+
 ## 部署说明
 
 ### 安装目录与服务
@@ -139,12 +166,13 @@ HTTP-FLV 加载失败时，如果有 HLS 地址，播放器会自动切换一次
 ```
 app/backend/        Go 后端（启动时自动建表/升级数据库：internal/database/schema.sql + seed_*.sql）
 app/frontend/dist/  前端（原生 ES Modules，无需构建）
-packaging/          打包脚本、ZLMediaKit 配置模板与版本、CI 安装测试
+packaging/          打包脚本、ZLMediaKit 配置模板与版本、CI 安装测试与 Docker 部署测试
+docker/             Docker 镜像（Dockerfile、入口脚本）与 docker-compose.yml
 install.sh          一键部署脚本
 tools/              运维诊断与测试脚本（读取 tools/.env.local，见 .env.example）
 ```
 
-- **发布**：推送 `v*` 标签后，GitHub Actions 分别在 x86_64 与 ARM64 上编译 livems、转推专用 FFmpeg 与 ZLMediaKit 并打包，随后在全新的 Ubuntu 22.04 / 24.04（x86_64）与 Ubuntu 22.04（ARM64）上自动执行「安装 → 注册首个管理员 → 推流播放（RTMP / RTMPS）→ 换证书 → 重置密码 → 改端口 → 升级 → 关闭 RTMPS → 卸载」全流程测试，全部通过才发布 Release。
+- **发布**：推送 `v*` 标签后，GitHub Actions 分别在 x86_64 与 ARM64 上编译 livems、转推专用 FFmpeg 与 ZLMediaKit 并打包，随后在全新的 Ubuntu 22.04 / 24.04（x86_64）与 Ubuntu 22.04（ARM64）上自动执行「安装 → 注册首个管理员 → 推流播放（RTMP / RTMPS）→ 换证书 → 重置密码 → 改端口 → 升级 → 关闭 RTMPS → 卸载」全流程测试，同时用 Docker Compose 测试镜像（推流、换证书、重建容器、重置密码），全部通过才发布 Release，并把 amd64 / arm64 镜像推送到 ghcr.io（配置了仓库 Secret `DOCKERHUB_USERNAME`、`DOCKERHUB_TOKEN` 时同时推送 Docker Hub）。
   Release 说明取自标签说明，发布时把本版更新内容写进标签：`git tag -a v1.2.0 -F 更新说明.md && git push origin v1.2.0`（说明用 Markdown，安装方法会自动附在后面）。
 - **本地打包**：
   ```bash
@@ -155,6 +183,7 @@ tools/              运维诊断与测试脚本（读取 tools/.env.local，见 
   bash packaging/build-package.sh arm64 1.1.0 /tmp/livems /path/to/MediaServer dist /tmp/forward
   ```
   正式包内置 FFmpeg 8.1.1，首次转推时释放到后端程序同目录，制播继续使用原有系统 FFmpeg。对应源码、许可与构建脚本在安装包的 `third-party/ffmpeg` 目录。未指定构建标签的开发环境使用 `studio.ffmpeg_path`，增强型转推要求该程序为 FFmpeg 8.1 及以上。
+- **本地构建镜像**：先把发布包放到 `dist/`（`gh release download -p 'streamswitch-linux-*.tar.gz' -D dist`，或本地打包产物），再执行 `docker buildx build -f docker/Dockerfile --platform linux/amd64,linux/arm64 -t streamswitch .`；`bash packaging/ci-docker-test.sh <镜像名>` 可在本机跑一遍 Docker 部署测试。
 - **后端命令行**：`livems -migrate`（仅建表/升级）、`livems -list-users`、`livems -reset-password -user <用户名>`（密码经环境变量 `LIVEMS_NEW_PASSWORD` 传入）、`livems -version`。
 
 ## 版本更新

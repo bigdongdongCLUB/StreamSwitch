@@ -1,0 +1,5 @@
+# 镜像构建只需要发布包与 docker/ 下的脚本；其余一律排除（仓库目录中有不入库的证书、数据库导出等私有文件）
+*
+!dist/streamswitch-linux-*.tar.gz
+!docker/entrypoint.sh
+!docker/streamswitch-cli.sh

@@ -170,7 +170,8 @@ export default {
       <el-alert v-else-if="status.state === 'failed'" title="上次升级未完成" type="error" :closable="false" show-icon
                 description="可在服务器查看升级日志（journalctl -u streamswitch-panel-upgrade）。" />
       <el-alert v-else-if="checkError" :title="checkError" type="warning" :closable="false" show-icon />
-      <el-alert v-else-if="release && !release.supported" title="此安装方式需使用终端安装器升级"
+      <el-alert v-else-if="release && !release.supported" title="此安装方式不支持在面板中升级"
+                description="一键安装：在服务器执行 sudo streamswitch 升级；Docker 部署：在 docker-compose.yml 所在目录执行 docker compose pull && docker compose up -d"
                 type="info" :closable="false" show-icon />
       <el-alert v-else-if="release && !release.available" title="当前已是最新正式版本"
                 type="success" :closable="false" show-icon />

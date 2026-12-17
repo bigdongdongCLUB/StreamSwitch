@@ -1,0 +1,74 @@
+# StreamSwitch Docker 部署
+#   1. 把本文件和 .env.example 放到同一目录，复制 .env.example 为 .env，填写 DB_PASS
+#   2. docker compose up -d
+# 升级：docker compose pull && docker compose up -d ｜ 日志：docker compose logs -f app
+# 重置管理员密码：docker compose exec app streamswitch reset-password
+name: streamswitch
+
+services:
+  app:
+    image: ${SS_IMAGE:-bigdongdong1028/streamswitch:latest}
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      HTTP_PORT: ${HTTP_PORT:-51880}
+      HTTPS_PORT: ${HTTPS_PORT:-51443}
+      RTMP_PORT: ${RTMP_PORT:-1935}
+      RTMPS_PORT: ${RTMPS_PORT:-1936}
+      RTSP_PORT: ${RTSP_PORT:-554}
+      DB_HOST: mysql
+      DB_NAME: streamswitch
+      DB_USER: streamswitch
+      DB_PASS: ${DB_PASS:?请在 .env 中设置 DB_PASS}
+      REDIS_HOST: redis
+      TZ: ${TZ:-Asia/Shanghai}
+    # 容器内外端口保持一致（后台显示的推流地址用的就是这些端口）。
+    # 把 RTMPS_PORT 或 RTSP_PORT 设为 0 关闭时，同时删除下面对应的一行。
+    ports:
+      - "${HTTP_PORT:-51880}:${HTTP_PORT:-51880}"
+      - "${HTTPS_PORT:-51443}:${HTTPS_PORT:-51443}"
+      - "${RTMP_PORT:-1935}:${RTMP_PORT:-1935}"
+      - "${RTMPS_PORT:-1936}:${RTMPS_PORT:-1936}"
+      - "${RTSP_PORT:-554}:${RTSP_PORT:-554}"
+    volumes:
+      - app-data:/data   # 证书、素材、HLS 密钥、站点 Nginx 配置、内部密钥
+
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    environment:
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+      MYSQL_DATABASE: streamswitch
+      MYSQL_USER: streamswitch
+      MYSQL_PASSWORD: ${DB_PASS:?请在 .env 中设置 DB_PASS}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h127.0.0.1 -u\"$$MYSQL_USER\" -p\"$$MYSQL_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "60", "1"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  app-data:
+  mysql-data:
+  redis-data:

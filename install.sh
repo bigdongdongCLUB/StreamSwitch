@@ -492,7 +492,7 @@ write_zlm_conf() {
   cp "$PKG_DIR/templates/zlm.ini" "$f"
   ini_set "$f" api secret "$ZLM_SECRET"
   ini_set "$f" general mediaServerId streamswitch
-  [[ -f /proc/net/if_inet6 ]] || ini_set "$f" general listen_ip 0.0.0.0   # 无 IPv6 的主机只监听 IPv4
+  [[ -s /proc/net/if_inet6 ]] || ini_set "$f" general listen_ip 0.0.0.0   # 无 IPv6 的主机（含禁用 IPv6 的容器）只监听 IPv4
   ini_set "$f" http port "$ZLM_HTTP_PORT"
   ini_set "$f" http rootPath "$INSTALL_DIR/zlm/www"
   ini_set "$f" protocol hls_save_path "$INSTALL_DIR/zlm/www"
@@ -709,7 +709,7 @@ write_nginx_conf() {
     k=$(awk '$1=="ssl_certificate_key"{sub(";","",$2); print $2; exit}' "$NGX_CONF")
     [[ -f $c && -f $k ]] && cert=$c && key=$k
   fi
-  [[ -f /proc/net/if_inet6 ]] && v6=1
+  [[ -s /proc/net/if_inet6 ]] && v6=1
   local proxy_common="proxy_set_header Host \$host;
         proxy_set_header X-Forwarded-Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
@@ -1311,4 +1311,5 @@ main() {
   esac
 }
 
-main "$@"
+# SS_SOURCE_ONLY=1 时只加载函数（Docker 镜像入口复用本脚本的配置生成函数）
+[[ -n ${SS_SOURCE_ONLY:-} ]] || main "$@"
